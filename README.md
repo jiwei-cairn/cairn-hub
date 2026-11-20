@@ -37,6 +37,10 @@
 # 1. 服务端（密钥/注册库落 -data，自动生成）
 go run ./cmd/cairn-hub -root ./ota-root -addr :8090 -data ./hub-data
 
+# 业务流程验证（暂无认证）：平台发布按钮接入前，可临时用 -anon-publish
+# 跳过写入口认证 —— 仅限联调，生产禁止。
+go run ./cmd/cairn-hub -root ./ota-root -addr :8090 -data ./hub-data -anon-publish
+
 # 2. 查看密钥（内容公钥 + keyId 需编译进设备侧信任列表）
 go run ./cmd/cairn-hub-admin -data ./hub-data init
 

@@ -63,6 +63,9 @@ func main() {
 		tlsCert = flag.String("tls-cert", "", "TLS 证书路径（空 = 明文 HTTP；生产必须 TLS 或反代终止）")
 		tlsKey  = flag.String("tls-key", "", "TLS 私钥路径")
 		windowS = flag.Int("window", 300, "请求签名防重放窗口（秒）")
+		// 显式匿名开关：仅用于业务流程验证（平台发布按钮接入前）。
+		// 生产环境禁止开启——写入口无认证等于把升级源交给任何可达网络的人。
+		anonPublish = flag.Bool("anon-publish", false, "匿名发布：跳过 /publish、/publish-product、/rescan 认证（仅限流程验证，生产禁止）")
 	)
 	flag.Parse()
 
@@ -97,9 +100,17 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", handleHealthz)
-	mux.HandleFunc("/publish", srv.requireAuth(trust.ScopePublishPackage, srv.handlePublish))
-	mux.HandleFunc("/publish-product", srv.requireAuth(trust.ScopePublishSuite, srv.handlePublishProduct))
-	mux.HandleFunc("/rescan", srv.requireAuth(trust.ScopePublishPackage, srv.handleRescan))
+	// 写入口：默认认证；-anon-publish 供业务流程验证跳过（显式开关 + 启动告警）。
+	if *anonPublish {
+		log.Printf("⚠ 匿名发布已开启（/publish、/publish-product、/rescan 无认证）——仅限流程验证，生产环境禁止")
+		mux.HandleFunc("/publish", srv.handlePublish)
+		mux.HandleFunc("/publish-product", srv.handlePublishProduct)
+		mux.HandleFunc("/rescan", srv.handleRescan)
+	} else {
+		mux.HandleFunc("/publish", srv.requireAuth(trust.ScopePublishPackage, srv.handlePublish))
+		mux.HandleFunc("/publish-product", srv.requireAuth(trust.ScopePublishSuite, srv.handlePublishProduct))
+		mux.HandleFunc("/rescan", srv.requireAuth(trust.ScopePublishPackage, srv.handleRescan))
+	}
 	mux.Handle("/cairn/", http.StripPrefix("/cairn/", http.FileServer(http.Dir(cairnDir))))
 	mux.HandleFunc("/", handleHelp)
 
