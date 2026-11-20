@@ -1,0 +1,23 @@
+# ---- Go ----
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+bin/
+dist/
+.gocache/
+
+# ---- 运行产物（devserver 时代的默认根目录名）----
+ota-root/
+
+# ---- IDE / 编辑器 ----
+.idea/
+.vscode/
+*.swp
+
+# ---- 系统文件 ----
+.DS_Store
+Thumbs.db
