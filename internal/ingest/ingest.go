@@ -278,7 +278,7 @@ func productResult(path string, m *pack.ProductManifest, canonical string, idem 
 }
 
 // openProductManifest 打开并校验 .cairnproduct
-//（严格：ZIP 仅含 manifest.json 一个条目且必须为首——H3：不携带二进制）。
+// （严格：ZIP 仅含 manifest.json 一个条目且必须为首——H3：不携带二进制）。
 func openProductManifest(path string) (*pack.ProductManifest, error) {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
@@ -347,11 +347,12 @@ func inspectProduct(path string) (*pack.ProductEntry, *pack.ProductManifest, err
 	}
 	return &pack.ProductEntry{
 		Name: m.Name, Version: m.Version,
-		URL:        filepath.ToSlash(mustRel(filepath.Dir(filepath.Dir(path)), path)),
-		Sha256:     sum,
-		SizeBytes:  st.Size(),
+		URL:         filepath.ToSlash(mustRel(filepath.Dir(filepath.Dir(path)), path)),
+		Sha256:      sum,
+		SizeBytes:   st.Size(),
 		DisplayName: m.DisplayName, Author: m.Author, Description: m.Description, Tags: m.Tags,
 		ReleasedAt: time.Now().UTC(), Notes: m.ReleaseNotes,
+		Services: m.Services, // 市场渲染与 M3 安装解析用
 	}, m, nil
 }
 
@@ -541,6 +542,9 @@ func InspectPkg(path string) (*pack.IndexEntry, error) {
 		MinPlatformVersion: m.MinPlatformVersion,
 		ReleasedAt:         time.Now().UTC(),
 		Notes:              m.ReleaseNotes,
+		// 市场展示元数据（设备端忽略）。
+		DisplayName: m.DisplayName, Author: m.Author, Description: m.Description,
+		Tags: m.Tags, Deps: m.Deps, ServiceType: m.ServiceType,
 	}, nil
 }
 
@@ -566,7 +570,7 @@ func writeIndexJSON(path string, v any) error {
 }
 
 // moveFile rename 优先，跨盘（Windows 的 C:→E: 等）回退为 copy+delete
-//（自 devserver 迁入）。源删除失败不视为失败：目标已完整写入。
+// （自 devserver 迁入）。源删除失败不视为失败：目标已完整写入。
 func moveFile(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
