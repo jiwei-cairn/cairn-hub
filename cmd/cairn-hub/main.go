@@ -1,22 +1,27 @@
-// cairn-hub — 发布与市场服务端（Phase 0 种子：自 cairn-platform cmd/devserver 迁入）。
+// cairn-hub — 发布与市场服务端（Phase 1：认证发布 + 内容签名）。
 //
-// 定位：设备 OTA 拉取的静态源 + 平台的发布入口。本文件为服务器侧逻辑基线
-// （静态托管 + 发布 + 重扫 + 故障注入）；Phase 1 将加入平台身份证书
-// （ed25519 迷你证书 + scopes）、请求验签、内容签名（F4 激活）与 enrollment。
+// 通道与信任方向：
 //
-// 能力：
-//   静态托管      http.ServeContent 原生支持 Range 断点续传
-//   发布          POST /publish 上传 .cairnpkg → 落位 → 自动重扫三份 index.json
-//   重扫          POST /rescan 手动刷新清单
-//   故障注入      ?fault=bad-hash|corrupt|slow|500（验证设备端失败处理）
+//	写  POST /publish、/rescan —— 平台身份证书 + 请求签名（trust 包），
+//	    功能域约束（scopes）；吊销查注册表，即刻生效。
+//	读  GET /cairn/** —— 纯静态托管（原生 Range），设备侧零改动；
+//	    落位包经内容签名（F4），services/index.json 附清单签名。
+//
+// 密钥与注册表落 -data 目录（identity.key / content.key / hub.db），
+// 私钥 0600、绝不入 git、绝不经网络发送（§12 硬约束）。
+// enrollment / 吊销 / 密钥查看：cmd/cairn-hub-admin。
 //
 // 用法：
-//   go run ./cmd/cairn-hub -root ./ota-root -addr :8090
+//
+//	go run ./cmd/cairn-hub -root ./ota-root -addr :8090 -data ./hub-data
+//	（生产必须经 TLS：-tls-cert / -tls-key，或由反向代理终止）
 package main
 
 import (
-	"archive/zip"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -32,147 +37,93 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jiwei-cairn/cairn-pkg/pack"
+	"github.com/jiwei-cairn/cairn-hub/internal/hubstore"
+	"github.com/jiwei-cairn/cairn-hub/internal/ingest"
+	"github.com/jiwei-cairn/cairn-hub/internal/keys"
+	"github.com/jiwei-cairn/cairn-pkg/trust"
+
+	"gorm.io/gorm"
 )
 
-var (
-	root = flag.String("root", "ota-root", "静态托管根目录（结构见 ota-server.md）")
-	addr = flag.String("addr", ":8090", "监听地址")
-)
+// maxUploadBytes 发布请求体上限（multipart 封装 + 包体）。
+const maxUploadBytes = 512 << 20
+
+type server struct {
+	keys   *keys.Store
+	db     *gorm.DB
+	ing    *ingest.Ingester
+	window time.Duration
+}
 
 func main() {
+	var (
+		root    = flag.String("root", "ota-root", "静态托管根目录（结构：{root}/cairn/…）")
+		addr    = flag.String("addr", ":8090", "监听地址")
+		data    = flag.String("data", "hub-data", "数据目录（密钥 + 身份注册库）")
+		tlsCert = flag.String("tls-cert", "", "TLS 证书路径（空 = 明文 HTTP；生产必须 TLS 或反代终止）")
+		tlsKey  = flag.String("tls-key", "", "TLS 私钥路径")
+		windowS = flag.Int("window", 300, "请求签名防重放窗口（秒）")
+	)
 	flag.Parse()
-	cairnDir := filepath.Join(*root, "cairn")
 
-	// 启动即重扫：目录里有包就能直接用。
-	if err := ensureLayout(cairnDir); err != nil {
-		log.Fatalf("初始化目录失败: %v", err)
+	ks, err := keys.Ensure(*data)
+	if err != nil {
+		log.Fatalf("密钥初始化失败: %v", err)
 	}
-	if err := rescan(cairnDir); err != nil {
-		log.Fatalf("初始清单生成失败: %v", err)
+	db, err := hubstore.Open(filepath.Join(*data, "hub.db"))
+	if err != nil {
+		log.Fatalf("注册库打开失败: %v", err)
+	}
+	cairnDir := filepath.Join(*root, "cairn")
+	if err := ensureLayout(cairnDir); err != nil {
+		log.Fatalf("目录初始化失败: %v", err)
+	}
+
+	srv := &server{
+		keys: ks, db: db,
+		ing: &ingest.Ingester{
+			CairnDir: cairnDir, ContentPriv: ks.ContentPriv, ContentKeyID: ks.ContentKeyID,
+		},
+		window: time.Duration(*windowS) * time.Second,
+	}
+
+	// 启动重扫（尽力而为：目录有坏包不阻断启动）。
+	if res, err := srv.ing.Reindex(); err != nil {
+		log.Printf("启动重扫失败: %v", err)
+	} else {
+		log.Printf("启动重扫完成：%d 个包纳入清单，跳过 %d 个不合规包", res.Packages, res.Skipped)
 	}
 
 	mux := http.NewServeMux()
-
-	// 静态托管（含 Range）：/cairn/** → root/cairn/**。
+	mux.HandleFunc("/healthz", handleHealthz)
+	mux.HandleFunc("/publish", srv.requireAuth(trust.ScopePublishPackage, srv.handlePublish))
+	mux.HandleFunc("/rescan", srv.requireAuth(trust.ScopePublishPackage, srv.handleRescan))
 	mux.Handle("/cairn/", http.StripPrefix("/cairn/", http.FileServer(http.Dir(cairnDir))))
+	mux.HandleFunc("/", handleHelp)
 
-	// 发布：上传包 → 落位 {name}/ → 重扫。
-	mux.HandleFunc("/publish", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST only", http.StatusMethodNotAllowed)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 512<<20)
-		if err := r.ParseMultipartForm(64 << 20); err != nil {
-			http.Error(w, "上传解析失败: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		files := r.MultipartForm.File["file"]
-		if len(files) == 0 {
-			http.Error(w, "缺少 file 字段", http.StatusBadRequest)
-			return
-		}
-		fh := files[0]
-		src, err := fh.Open()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		defer src.Close()
+	handler := withFaultInjection(cairnDir, mux)
 
-		// 先暂存到 temp：服务名从包内 manifest 读取（权威来源），
-		// 避免从文件名解析（服务名本身可含连字符，启发式不可靠）。
-		tmp, err := os.CreateTemp("", "devpub-*.cairnpkg")
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		tmpPath := tmp.Name()
-		n, err := io.Copy(tmp, src)
-		tmp.Close()
-		if err != nil {
-			_ = os.Remove(tmpPath)
-			http.Error(w, "保存失败: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		// 校验 + 取 manifest（不合规的包不进清单）。
-		p, err := pack.Open(tmpPath)
-		if err != nil {
-			_ = os.Remove(tmpPath)
-			http.Error(w, "包不合规，已拒收: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		m := p.Manifest
-		_ = p.Close()
-
-		dstDir := filepath.Join(cairnDir, "services", m.Name)
-		if err := os.MkdirAll(dstDir, 0o755); err != nil {
-			_ = os.Remove(tmpPath)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		// 规范四元组文件名（F2），与包内声明一致。
-		canonical := fmt.Sprintf("%s-%s-%s-%s.cairnpkg", m.Name, m.Version, m.Os, m.Arch)
-		dst := filepath.Join(dstDir, canonical)
-		if err := moveFile(tmpPath, dst); err != nil {
-			_ = os.Remove(tmpPath)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if err := rescan(cairnDir); err != nil {
-			http.Error(w, "包已保存但清单生成失败: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		fmt.Fprintf(w, "published: %s (%d bytes), index refreshed\n", canonical, n)
-	})
-
-	// 手动重扫。
-	mux.HandleFunc("/rescan", func(w http.ResponseWriter, r *http.Request) {
-		if err := rescan(cairnDir); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		fmt.Fprintln(w, "index refreshed")
-	})
-
-	// 故障注入页（说明）。
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		fmt.Fprintf(w, `cairn-hub
-  GET  /cairn/**          静态托管（Range 支持）
-  POST /publish           上传 .cairnpkg（form 字段 file；可选 name）
-  POST /rescan            重扫目录生成 index.json
-  故障注入（附加在任意 /cairn 请求上）:
-       ?fault=bad-hash    清单返回错误的 sha256
-       ?fault=corrupt     包响应被截断
-       ?fault=slow        响应限速（约 10KB/s）
-       ?fault=500         返回 500
-`)
-	})
-
-	// 故障注入中间件。
-	handler := withFaultInjection(mux)
-
-	// 端口预绑定：失败时给出可操作的占用诊断（多为上次 go run 的孤儿实例
-	// 占着端口——go run 被 Ctrl+C/IDE 停止后，其编译产物常成孤儿继续存活）。
-	ln, err := net.Listen("tcp", *addr)
-	if err != nil {
+	// 端口预绑定：失败时给出可操作的占用诊断（go run 孤儿实例是常见元凶）。
+	ln, listenErr := net.Listen("tcp", *addr)
+	if listenErr != nil {
 		log.Fatalf("端口 %s 监听失败：%v\n"+
 			"  多为上次运行的残留实例占用。定位并结束它：\n"+
 			"    netstat -ano | findstr %s\n"+
-			"    taskkill /PID <上面查到的PID> /F\n", *addr, err, *addr)
+			"    taskkill /PID <上面查到的PID> /F\n", *addr, listenErr, *addr)
 	}
 
-	srv := &http.Server{Handler: handler}
+	httpSrv := &http.Server{Handler: handler}
 	go func() {
-		log.Printf("cairn-hub 监听 %s （root=%s）", *addr, cairnDir)
+		log.Printf("cairn-hub 监听 %s （root=%s data=%s tls=%v）",
+			*addr, cairnDir, *data, *tlsCert != "")
 		log.Printf("设备端配置：设置 → 远程升级 → 服务器地址 http://<本机IP>%s", *addr)
-		log.Printf("停止：Ctrl+C（优雅关闭，端口立即释放）")
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if *tlsCert != "" {
+			err = httpSrv.ServeTLS(ln, *tlsCert, *tlsKey)
+		} else {
+			err = httpSrv.Serve(ln)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal(err)
 		}
 	}()
@@ -184,11 +135,11 @@ func main() {
 	log.Printf("收到停止信号，正在关闭（等待在途请求，最多 3s）…")
 	sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(sctx)
+	_ = httpSrv.Shutdown(sctx)
 	log.Printf("已退出，端口 %s 已释放", *addr)
 }
 
-// ensureLayout 建目录骨架 + products 占位清单。
+// ensureLayout 建目录骨架。
 func ensureLayout(cairnDir string) error {
 	for _, d := range []string{
 		filepath.Join(cairnDir, "services"),
@@ -198,155 +149,168 @@ func ensureLayout(cairnDir string) error {
 			return err
 		}
 	}
-	placeholder := map[string]any{
-		"schema": 1, "generatedAt": time.Now().UTC(),
-		"placeholder": true,
-		"note":       "产品 / 组态域尚未实现，实现留待编排功能落地",
-		"products":   []any{},
-	}
-	raw, _ := json.MarshalIndent(placeholder, "", "  ")
-	return os.WriteFile(filepath.Join(cairnDir, "products", "index.json"), raw, 0o644)
+	return nil
 }
 
-// rescan 扫描 services/*/*.cairnpkg → 读每包首条目 manifest →
-// 生成 services/index.json 与根 index.json（cairn-publish 的等价实现）。
-func rescan(cairnDir string) error {
-	svcDir := filepath.Join(cairnDir, "services")
-	entries := []pack.IndexEntry{}
+func handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"status":"ok","time":%q}`, time.Now().Format(time.RFC3339))
+}
 
-	err := filepath.WalkDir(svcDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".cairnpkg") {
-			return nil
+func handleHelp(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	fmt.Fprintf(w, `cairn-hub
+  GET  /healthz            存活探针
+  GET  /cairn/**           静态托管（Range 支持，设备 OTA 拉取）
+  POST /publish            认证发布（X-Cairn-Cert / -Timestamp / -Signature）
+  POST /rescan             认证重扫
+  故障注入（开发验证，附加在任意 /cairn 请求上）:
+       ?fault=bad-hash|corrupt|slow|500
+`)
+}
+
+/* ═══════════════════ 认证中间件 ═══════════════════ */
+
+// requireAuth 认证链：证书头解码 → 根签名+有效期 → 吊销（注册表）→
+// 功能域（scopes）→ 请求签名（时间窗 + 请求体哈希）。
+//
+// 请求体流式落临时文件并同时计算哈希（大包不进内存）；验签通过后把
+// body 重指向该文件，下游照常解析 multipart。临时文件在请求结束后回收。
+func (s *server) requireAuth(scope string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		unauthorized := func(format string, args ...any) {
+			http.Error(w, fmt.Sprintf(format, args...), http.StatusUnauthorized)
 		}
-		e, perr := inspectPkg(path)
-		if perr != nil {
-			log.Printf("跳过不合规包 %s: %v", d.Name(), perr)
-			return nil
+
+		certRaw, err := base64.StdEncoding.DecodeString(r.Header.Get(trust.HeaderCert))
+		if err != nil || len(certRaw) == 0 {
+			unauthorized("缺少或损坏的证书头 %s", trust.HeaderCert)
+			return
 		}
-		entries = append(entries, *e)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	svcIdx := map[string]any{
-		"schema":      1,
-		"generatedAt": time.Now().UTC(),
-		"packages":    entries,
-	}
-	raw, _ := json.MarshalIndent(svcIdx, "", "  ")
-	if err := os.WriteFile(filepath.Join(svcDir, "index.json"), raw, 0o644); err != nil {
-		return err
-	}
-
-	rootIdx := map[string]any{
-		"schema":      1,
-		"generatedAt": time.Now().UTC(),
-		"domains": map[string]any{
-			"services": map[string]any{
-				"index": "services/index.json", "count": len(entries),
-				"updatedAt": time.Now().UTC(),
-			},
-			"products": map[string]any{
-				"index": "products/index.json", "count": 0,
-				"updatedAt": time.Now().UTC(), "placeholder": true,
-			},
-		},
-	}
-	raw, _ = json.MarshalIndent(rootIdx, "", "  ")
-	return os.WriteFile(filepath.Join(cairnDir, "index.json"), raw, 0o644)
-}
-
-// inspectPkg 读包首条目 manifest，生成清单条目（url 为相对 services/index.json）。
-func inspectPkg(path string) (*pack.IndexEntry, error) {
-	zr, err := zip.OpenReader(path)
-	if err != nil {
-		return nil, err
-	}
-	defer zr.Close()
-	if len(zr.File) == 0 || zr.File[0].Name != "manifest.json" {
-		return nil, fmt.Errorf("manifest.json 不是首条目")
-	}
-	rc, err := zr.File[0].Open()
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	m := new(pack.Manifest)
-	if err := json.Unmarshal(data, m); err != nil {
-		return nil, err
-	}
-	if err := m.Validate(); err != nil {
-		return nil, err
-	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	sum, err := pack.Sha256File(path)
-	if err != nil {
-		return nil, err
-	}
-	return &pack.IndexEntry{
-		Name: m.Name, Version: m.Version, Os: m.Os, Arch: m.Arch,
-		// url 相对本清单（services/index.json）的路径：包在 services/{name}/ 下，
-		// 无需 ../ 回退（ota-server.md S1/G6）。
-		URL:        filepath.ToSlash(mustRel(filepath.Dir(filepath.Dir(path)), path)),
-		Sha256:     sum,
-		SizeBytes:  st.Size(),
-		ReleasedAt: time.Now().UTC(),
-		Notes:      m.ReleaseNotes,
-	}, nil
-}
-
-func mustRel(base, target string) string {
-	rel, err := filepath.Rel(base, target)
-	if err != nil {
-		return filepath.Base(target)
-	}
-	return rel
-}
-
-// moveFile rename 优先，跨盘（Windows 的 C:→E: 等）回退为 copy+delete。
-// 源文件删除失败（杀毒/索引短暂锁定 %TEMP% 新文件）不视为失败：
-// 目标已完整写入，残留的 temp 文件由系统清理。
-func moveFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(dst)
-		return err
-	}
-	for i := 0; i < 5; i++ {
-		if err := os.Remove(src); err == nil {
-			return nil
+		cert, err := trust.ParseCertificate(certRaw)
+		if err != nil {
+			unauthorized("%v", err)
+			return
 		}
-		time.Sleep(100 * time.Millisecond)
+		if err := cert.Verify(s.keys.IdentityPub, time.Now()); err != nil {
+			unauthorized("证书无效: %v", err)
+			return
+		}
+		if hubstore.IsRevoked(s.db, cert.PlatformID) {
+			http.Error(w, "平台身份已吊销: "+cert.PlatformID, http.StatusForbidden)
+			return
+		}
+		if !cert.HasScope(scope) {
+			http.Error(w, "缺少功能域 "+scope, http.StatusForbidden)
+			return
+		}
+
+		// 请求体：流式落盘 + 哈希。
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+		tmp, err := os.CreateTemp("", "hubreq-*")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer func() { _ = tmp.Close(); _ = os.Remove(tmp.Name()) }()
+		hasher := sha256.New()
+		n, err := io.Copy(io.MultiWriter(tmp, hasher), r.Body)
+		if err != nil {
+			http.Error(w, "请求体读取失败（上限 512MB）: "+err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		if err := trust.VerifyRequestHash(cert, r.Method, r.URL.Path,
+			hex.EncodeToString(hasher.Sum(nil)),
+			r.Header.Get(trust.HeaderTimestamp), r.Header.Get(trust.HeaderSignature),
+			time.Now(), s.window); err != nil {
+			unauthorized("请求签名无效: %v", err)
+			return
+		}
+
+		// 验签通过：body 重指向临时文件，下游照常消费。
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		r.Body = tmp
+		r.ContentLength = n
+		next(w, r)
 	}
-	return nil // 源删除尽力而为
 }
 
-/* ═══════════════════ 故障注入中间件 ═══════════════════ */
+/* ═══════════════════ 处理器 ═══════════════════ */
+
+// handlePublish 认证发布：multipart(file) → 暂存 → 发布流水线。
+func (s *server) handlePublish(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(64 << 20); err != nil {
+		http.Error(w, "上传解析失败: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	files := r.MultipartForm.File["file"]
+	if len(files) == 0 {
+		http.Error(w, "缺少 file 字段", http.StatusBadRequest)
+		return
+	}
+	fh := files[0]
+	if !strings.HasSuffix(strings.ToLower(fh.Filename), ".cairnpkg") {
+		http.Error(w, "仅接受 .cairnpkg 包", http.StatusBadRequest)
+		return
+	}
+	src, err := fh.Open()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer src.Close()
+
+	tmp, err := os.CreateTemp("", "hubpub-*.cairnpkg")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		http.Error(w, "暂存失败: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	res, err := s.ing.Publish(tmp.Name())
+	if err != nil {
+		if errors.Is(err, ingest.ErrConflict) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, res)
+}
+
+// handleRescan 认证重扫。
+func (s *server) handleRescan(w http.ResponseWriter, r *http.Request) {
+	res, err := s.ing.Reindex()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, res)
+}
+
+// writeJSON 统一成功封装：{code:0, data}（与生态 REST 风格一致）。
+func writeJSON(w http.ResponseWriter, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
+}
+
+/* ═══════════════════ 故障注入（开发验证，自 devserver 迁入） ═══════════════════ */
 
 // withFaultInjection 对 /cairn 请求按 ?fault= 参数注入故障：
 //
@@ -354,7 +318,7 @@ func moveFile(src, dst string) error {
 //	corrupt   包响应截断一半（验证完整性校验与重试）
 //	slow      限速 ~10KB/s（验证超时）
 //	500       直接 500
-func withFaultInjection(next http.Handler) http.Handler {
+func withFaultInjection(cairnDir string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fault := r.URL.Query().Get("fault")
 		if fault == "" || !strings.HasPrefix(r.URL.Path, "/cairn/") {
@@ -368,16 +332,14 @@ func withFaultInjection(next http.Handler) http.Handler {
 		case "slow":
 			next.ServeHTTP(&slowWriter{w}, r)
 		case "bad-hash":
-			// 仅对服务清单注入；其他请求原样。
 			if strings.HasSuffix(r.URL.Path, "/services/index.json") {
-				injectBadHash(w, r)
+				injectBadHash(cairnDir, w, r)
 				return
 			}
 			next.ServeHTTP(w, r)
 		case "corrupt":
-			// 仅对 .cairnpkg 注入；其他请求原样。
 			if strings.HasSuffix(r.URL.Path, ".cairnpkg") {
-				injectCorrupt(w, r)
+				injectCorrupt(cairnDir, w, r)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -388,8 +350,8 @@ func withFaultInjection(next http.Handler) http.Handler {
 }
 
 // injectBadHash 返回 sha256 被改写的清单。
-func injectBadHash(w http.ResponseWriter, r *http.Request) {
-	f, err := os.Open(filepath.Join(*root, "cairn", "services", "index.json"))
+func injectBadHash(cairnDir string, w http.ResponseWriter, r *http.Request) {
+	f, err := os.Open(filepath.Join(cairnDir, "services", "index.json"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -414,11 +376,10 @@ func injectBadHash(w http.ResponseWriter, r *http.Request) {
 }
 
 // injectCorrupt 返回截断一半的包体。
-func injectCorrupt(w http.ResponseWriter, r *http.Request) {
+func injectCorrupt(cairnDir string, w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/cairn/")
-	base := filepath.Join(*root, "cairn")
-	full := filepath.Clean(filepath.Join(base, rel))
-	if rp, err := filepath.Rel(base, full); err != nil || rp == ".." || strings.HasPrefix(rp, ".."+string(filepath.Separator)) {
+	full := filepath.Clean(filepath.Join(cairnDir, rel))
+	if rp, err := filepath.Rel(cairnDir, full); err != nil || rp == ".." || strings.HasPrefix(rp, ".."+string(filepath.Separator)) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
