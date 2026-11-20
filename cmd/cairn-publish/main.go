@@ -119,13 +119,20 @@ func run(hubURL, certPath, keyPath, pkgPath string) error {
 		return err
 	}
 
-	ts, sig, err := trust.SignRequestHash(priv, cert.PlatformID, http.MethodPost, "/publish",
+	// 按扩展名路由：.cairnproduct → /publish-product，其余 → /publish。
+	// 签名对象与请求 URL 必须使用同一 path。
+	endpoint := "/publish"
+	if strings.HasSuffix(strings.ToLower(pkgPath), ".cairnproduct") {
+		endpoint = "/publish-product"
+	}
+
+	ts, sig, err := trust.SignRequestHash(priv, cert.PlatformID, http.MethodPost, endpoint,
 		hex.EncodeToString(hasher.Sum(nil)), time.Now())
 	if err != nil {
 		return err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(hubURL, "/")+"/publish", tmp)
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(hubURL, "/")+endpoint, tmp)
 	if err != nil {
 		return err
 	}

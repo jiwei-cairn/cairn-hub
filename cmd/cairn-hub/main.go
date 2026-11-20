@@ -91,12 +91,14 @@ func main() {
 	if res, err := srv.ing.Reindex(); err != nil {
 		log.Printf("启动重扫失败: %v", err)
 	} else {
-		log.Printf("启动重扫完成：%d 个包纳入清单，跳过 %d 个不合规包", res.Packages, res.Skipped)
+		log.Printf("启动重扫完成：%d 个服务包、%d 个产品纳入清单，跳过 %d 个不合规条目",
+			res.Packages, res.Products, res.Skipped)
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", handleHealthz)
 	mux.HandleFunc("/publish", srv.requireAuth(trust.ScopePublishPackage, srv.handlePublish))
+	mux.HandleFunc("/publish-product", srv.requireAuth(trust.ScopePublishSuite, srv.handlePublishProduct))
 	mux.HandleFunc("/rescan", srv.requireAuth(trust.ScopePublishPackage, srv.handleRescan))
 	mux.Handle("/cairn/", http.StripPrefix("/cairn/", http.FileServer(http.Dir(cairnDir))))
 	mux.HandleFunc("/", handleHelp)
@@ -165,7 +167,8 @@ func handleHelp(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, `cairn-hub
   GET  /healthz            存活探针
   GET  /cairn/**           静态托管（Range 支持，设备 OTA 拉取）
-  POST /publish            认证发布（X-Cairn-Cert / -Timestamp / -Signature）
+  POST /publish            认证发布 .cairnpkg（X-Cairn-* 签名头）
+  POST /publish-product    认证发布 .cairnproduct（scope: publish-suite）
   POST /rescan             认证重扫
   故障注入（开发验证，附加在任意 /cairn 请求上）:
        ?fault=bad-hash|corrupt|slow|500
@@ -243,48 +246,72 @@ func (s *server) requireAuth(scope string, next http.HandlerFunc) http.HandlerFu
 
 /* ═══════════════════ 处理器 ═══════════════════ */
 
-// handlePublish 认证发布：multipart(file) → 暂存 → 发布流水线。
-func (s *server) handlePublish(w http.ResponseWriter, r *http.Request) {
+// saveUpload 解析 multipart（字段 file，按后缀校验）并暂存到临时文件。
+// 返回临时文件路径；调用方负责 os.Remove。
+func saveUpload(w http.ResponseWriter, r *http.Request, wantSuffix string) (string, error) {
 	if err := r.ParseMultipartForm(64 << 20); err != nil {
-		http.Error(w, "上传解析失败: "+err.Error(), http.StatusBadRequest)
-		return
+		return "", fmt.Errorf("上传解析失败: %w", err)
 	}
 	files := r.MultipartForm.File["file"]
 	if len(files) == 0 {
-		http.Error(w, "缺少 file 字段", http.StatusBadRequest)
-		return
+		return "", errors.New("缺少 file 字段")
 	}
 	fh := files[0]
-	if !strings.HasSuffix(strings.ToLower(fh.Filename), ".cairnpkg") {
-		http.Error(w, "仅接受 .cairnpkg 包", http.StatusBadRequest)
-		return
+	if !strings.HasSuffix(strings.ToLower(fh.Filename), wantSuffix) {
+		return "", fmt.Errorf("仅接受 %s 包", wantSuffix)
 	}
 	src, err := fh.Open()
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	tmp, err := os.CreateTemp("", "hubpub-*")
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return "", fmt.Errorf("暂存失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
+}
+
+// handlePublish 认证发布服务包（scope: publish-package）。
+func (s *server) handlePublish(w http.ResponseWriter, r *http.Request) {
+	path, err := saveUpload(w, r, ".cairnpkg")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer src.Close()
-
-	tmp, err := os.CreateTemp("", "hubpub-*.cairnpkg")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := io.Copy(tmp, src); err != nil {
-		_ = tmp.Close()
-		http.Error(w, "暂存失败: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	res, err := s.ing.Publish(tmp.Name())
+	defer os.Remove(path)
+	res, err := s.ing.Publish(path)
 	if err != nil {
 		if errors.Is(err, ingest.ErrConflict) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, res)
+}
+
+// handlePublishProduct 认证发布产品套件（scope: publish-suite）。
+func (s *server) handlePublishProduct(w http.ResponseWriter, r *http.Request) {
+	path, err := saveUpload(w, r, ".cairnproduct")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer os.Remove(path)
+	res, err := s.ing.PublishProduct(path)
+	if err != nil {
+		if errors.Is(err, ingest.ErrConflict) || errors.Is(err, ingest.ErrBrokenRefs) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}

@@ -26,7 +26,8 @@
 | 能力 | 说明 |
 |---|---|
 | `GET /cairn/**` | 静态托管（原生 Range 断点续传），设备侧零改动 |
-| `POST /publish` | **认证发布**：平台身份证书 + 请求签名（防篡改/防重放）→ 验包 → 冲突规则（同四元组同内容幂等 / 异内容拒绝）→ 内容签名重签 manifest → 落位 → 自动重扫 |
+| `POST /publish` | **认证发布服务包**（scope: publish-package）：平台身份证书 + 请求签名（防篡改/防重放）→ 验包 → 冲突规则（同四元组同内容幂等 / 异内容拒绝）→ 内容签名重签 manifest → 落位 → 自动重扫 |
+| `POST /publish-product` | **认证发布产品套件**（scope: publish-suite）：验格式（manifest-only ZIP）→ 引用完整性（引用的服务版本必须已发布）→ 冲突规则 → 落位 → 重扫；`products/index.json` 真实生成（含签名、引用完整性、releasedAt 幂等，无 placeholder） |
 | `POST /rescan` | 认证重扫：全量重建三份 index.json（releasedAt 沿用旧值、确定性排序、清单签名） |
 | 故障注入 | `?fault=bad-hash\|corrupt\|slow\|500`（开发验证用） |
 
@@ -70,7 +71,7 @@ go run ./cmd/cairn-hub-admin -data ./hub-data revoke -name site-01
 ## Roadmap
 
 - **Phase 2**：服务器包管理（列表 / 删除）、发布历史
-- **M3**：市场目录（products 域转正，`.cairnproduct` 发布 + 引用校验）
+- **M3**：市场目录（products 域真实生成已完成 ✅；编排安装语义与平台侧套件管理随 M3 落地）
 
 ## 依赖
 

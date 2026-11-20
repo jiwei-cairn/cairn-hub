@@ -31,20 +31,24 @@ import (
 // ErrConflict 同四元组已存在且内容不同。
 var ErrConflict = errors.New("版本冲突：同四元组已存在且内容不同")
 
+// ErrBrokenRefs 产品套件引用的服务版本未在服务器发布。
+var ErrBrokenRefs = errors.New("套件引用未发布的服务版本")
+
 // Result 发布结果。
 type Result struct {
 	Name       string `json:"name"`
 	Version    string `json:"version"`
 	Canonical  string `json:"canonical"` // 相对 cairn/ 的规范路径
-	Sha256     string `json:"sha256"`    // 落位文件整包哈希（经内容签名，可能与上传包不同）
+	Sha256     string `json:"sha256"`    // 落位文件整包哈希（服务包经内容签名，可能与上传包不同）
 	SizeBytes  int64  `json:"sizeBytes"`
 	Idempotent bool   `json:"idempotent"` // 同四元组同内容重复上传，未重写
 }
 
 // ReindexResult 重扫结果。
 type ReindexResult struct {
-	Packages int `json:"packages"` // 纳入清单的包数
-	Skipped  int `json:"skipped"`  // 跳过的不合规包数
+	Packages int `json:"packages"` // 纳入服务清单的包数
+	Products int `json:"products"` // 纳入产品清单的套件数
+	Skipped  int `json:"skipped"`  // 跳过的不合规条目（服务包 + 产品包合计）
 }
 
 // Ingester 发布器。
@@ -199,6 +203,158 @@ func (g *Ingester) rebuildSigned(srcPath string, m *pack.Manifest) (string, erro
 	return out, nil
 }
 
+/* ═══════════════════ 产品发布（.cairnproduct，scope: publish-suite） ═══════════════════ */
+
+// PublishProduct 发布产品套件：验格式 → 引用完整性（对照当前服务清单）→
+// 冲突判定（同名同版本：同 sha 幂等 / 异 sha 拒绝）→ 落位 → 重扫。
+//
+// 产品包不重签 manifest（在线通道由产品清单签名覆盖；包内 signature 为
+// 预留字段），整包 sha 即内容指纹。
+func (g *Ingester) PublishProduct(pkgPath string) (*Result, error) {
+	m, err := openProductManifest(pkgPath)
+	if err != nil {
+		return nil, fmt.Errorf("产品包校验失败: %w", err)
+	}
+
+	// 引用完整性：对照当前服务清单（最后一次重扫的权威状态）。
+	svcSet, err := g.serviceVersionSet()
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range m.Services {
+		if !svcSet[r.Name+"|"+r.Version] {
+			return nil, fmt.Errorf("%w：%s@%s 未在服务器发布（请先发布引用的服务）",
+				ErrBrokenRefs, r.Name, r.Version)
+		}
+	}
+
+	canonical := fmt.Sprintf("%s-%s.cairnproduct", m.Name, m.Version)
+	dstDir := filepath.Join(g.CairnDir, "products", m.Name)
+	dst := filepath.Join(dstDir, canonical)
+
+	if _, err := os.Stat(dst); err == nil {
+		old, err := pack.Sha256File(dst)
+		if err != nil {
+			return nil, err
+		}
+		sum, err := pack.Sha256File(pkgPath)
+		if err != nil {
+			return nil, err
+		}
+		if old == sum {
+			return productResult(dst, m, canonical, true)
+		}
+		return nil, fmt.Errorf("%w：%s 已存在且内容不同；如需重发请先删除或提升版本号",
+			ErrConflict, canonical)
+	}
+
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := moveFile(pkgPath, dst); err != nil {
+		return nil, err
+	}
+	if _, err := g.Reindex(); err != nil {
+		return nil, fmt.Errorf("落位成功但清单重建失败（可经 /rescan 修复）: %w", err)
+	}
+	return productResult(dst, m, canonical, false)
+}
+
+// productResult 从落位文件计算产品发布结果。
+func productResult(path string, m *pack.ProductManifest, canonical string, idem bool) (*Result, error) {
+	sum, err := pack.Sha256File(path)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Result{
+		Name: m.Name, Version: m.Version,
+		Canonical: "products/" + m.Name + "/" + canonical,
+		Sha256:    sum, SizeBytes: st.Size(), Idempotent: idem,
+	}, nil
+}
+
+// openProductManifest 打开并校验 .cairnproduct
+//（严格：ZIP 仅含 manifest.json 一个条目且必须为首——H3：不携带二进制）。
+func openProductManifest(path string) (*pack.ProductManifest, error) {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	if len(zr.File) == 0 || zr.File[0].Name != "manifest.json" {
+		return nil, fmt.Errorf("manifest.json 不是首条目")
+	}
+	if len(zr.File) != 1 {
+		return nil, fmt.Errorf("产品包只允许 manifest.json 一个条目（H3：不携带二进制），实际 %d 个", len(zr.File))
+	}
+	rc, err := zr.File[0].Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	m := new(pack.ProductManifest)
+	if err := json.Unmarshal(data, m); err != nil {
+		return nil, err
+	}
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// serviceVersionSet 当前服务清单的 name|version 集合（最后一次重扫的权威状态）。
+func (g *Ingester) serviceVersionSet() (map[string]bool, error) {
+	raw, err := os.ReadFile(filepath.Join(g.CairnDir, "services", "index.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]bool{}, nil
+		}
+		return nil, err
+	}
+	si, err := pack.ParseServicesIndex(raw)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(si.Packages))
+	for _, e := range si.Packages {
+		set[e.Name+"|"+e.Version] = true
+	}
+	return set, nil
+}
+
+// inspectProduct 读产品包清单，生成产品清单条目（url 相对 products/index.json）。
+// 同时返回 manifest 供引用完整性检查。
+func inspectProduct(path string) (*pack.ProductEntry, *pack.ProductManifest, error) {
+	m, err := openProductManifest(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	sum, err := pack.Sha256File(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &pack.ProductEntry{
+		Name: m.Name, Version: m.Version,
+		URL:        filepath.ToSlash(mustRel(filepath.Dir(filepath.Dir(path)), path)),
+		Sha256:     sum,
+		SizeBytes:  st.Size(),
+		DisplayName: m.DisplayName, Author: m.Author, Description: m.Description, Tags: m.Tags,
+		ReleasedAt: time.Now().UTC(), Notes: m.ReleaseNotes,
+	}, m, nil
+}
+
 // Reindex 全量重扫：重建三份 index.json。
 func (g *Ingester) Reindex() (ReindexResult, error) {
 	res := ReindexResult{}
@@ -261,7 +417,69 @@ func (g *Ingester) Reindex() (ReindexResult, error) {
 		return res, err
 	}
 
-	// 根索引（总入口）。
+	// ── 产品域：扫描 → 引用完整性 → 真实清单（不写 placeholder）──
+	prodDir := filepath.Join(g.CairnDir, "products")
+	if err := os.MkdirAll(prodDir, 0o755); err != nil {
+		return res, err
+	}
+	// 引用完整性对照本次扫描的实时服务集合（非旧清单快照）。
+	svcSet := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		svcSet[e.Name+"|"+e.Version] = true
+	}
+	// 旧产品清单的 releasedAt：沿用旧值，重扫幂等。
+	oldProdReleased := map[string]time.Time{}
+	if raw, err := os.ReadFile(filepath.Join(prodDir, "index.json")); err == nil {
+		if pi, perr := pack.ParseProductsIndex(raw); perr == nil {
+			for _, e := range pi.Products {
+				oldProdReleased[e.Name+"|"+e.Version] = e.ReleasedAt
+			}
+		}
+	}
+	prodEntries := []pack.ProductEntry{} // 非 nil：序列化为 [] 而非 null
+	err = filepath.WalkDir(prodDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".cairnproduct") {
+			return nil
+		}
+		e, pm, perr := inspectProduct(path)
+		if perr != nil {
+			res.Skipped++
+			return nil // 坏产品包跳过并计数，不阻断清单重建
+		}
+		for _, ref := range pm.Services {
+			if !svcSet[ref.Name+"|"+ref.Version] {
+				res.Skipped++ // 引用悬空：文件保留在树中，不纳入清单
+				return nil
+			}
+		}
+		if old, ok := oldProdReleased[e.Name+"|"+e.Version]; ok && !old.IsZero() {
+			e.ReleasedAt = old
+		}
+		prodEntries = append(prodEntries, *e)
+		return nil
+	})
+	if err != nil {
+		return res, err
+	}
+	// 确定性排序：name ↑ → version ↓（semver）。
+	sort.Slice(prodEntries, func(i, j int) bool {
+		a, b := prodEntries[i], prodEntries[j]
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return pack.MustCompareSemVer(a.Version, b.Version) > 0
+	})
+	res.Products = len(prodEntries)
+
+	pi := &pack.ProductsIndex{Schema: pack.SchemaVersion, GeneratedAt: now, Products: prodEntries}
+	if err := trust.SignProductsIndex(pi, g.ContentPriv, g.ContentKeyID); err != nil {
+		return res, fmt.Errorf("产品清单签名失败: %w", err)
+	}
+	if err := writeIndexJSON(filepath.Join(prodDir, "index.json"), pi); err != nil {
+		return res, err
+	}
+
+	// 根索引（总入口）：products 域真实计数，无 placeholder。
 	rootIdx := map[string]any{
 		"schema":      pack.SchemaVersion,
 		"generatedAt": now,
@@ -270,29 +488,12 @@ func (g *Ingester) Reindex() (ReindexResult, error) {
 				"index": "services/index.json", "count": len(entries), "updatedAt": now,
 			},
 			"products": map[string]any{
-				"index": "products/index.json", "count": 0,
-				"updatedAt": now, "placeholder": true,
+				"index": "products/index.json", "count": len(prodEntries), "updatedAt": now,
 			},
 		},
 	}
 	if err := writeIndexJSON(filepath.Join(g.CairnDir, "index.json"), rootIdx); err != nil {
 		return res, err
-	}
-
-	// products 占位（H1：不存在时创建）。
-	prodDir := filepath.Join(g.CairnDir, "products")
-	prodIdx := filepath.Join(prodDir, "index.json")
-	if _, err := os.Stat(prodIdx); os.IsNotExist(err) {
-		if err := os.MkdirAll(prodDir, 0o755); err != nil {
-			return res, err
-		}
-		placeholder := map[string]any{
-			"schema": pack.SchemaVersion, "generatedAt": now, "placeholder": true,
-			"note": "产品 / 组态域尚未实现，实现留待编排功能落地", "products": []any{},
-		}
-		if err := writeIndexJSON(prodIdx, placeholder); err != nil {
-			return res, err
-		}
 	}
 	return res, nil
 }
