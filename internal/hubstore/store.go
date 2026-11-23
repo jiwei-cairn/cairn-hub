@@ -17,11 +17,11 @@ import (
 
 // Platform 注册表行。
 type Platform struct {
-	ID         uint      `gorm:"primaryKey"`
-	PlatformID string    `gorm:"uniqueIndex;not null"`
-	PublicKey  string    // base64(ed25519)
-	Scopes     string    // 逗号分隔（publish-package|publish-suite|market）
-	CertJSON   string    // 签发的证书全文（审计与再签发依据）
+	ID         uint   `gorm:"primaryKey"`
+	PlatformID string `gorm:"uniqueIndex;not null"`
+	PublicKey  string // base64(ed25519)
+	Scopes     string // 逗号分隔（publish-package|publish-suite|market）
+	CertJSON   string // 签发的证书全文（审计与再签发依据）
 	IssuedAt   time.Time
 	ExpiresAt  time.Time
 	Revoked    bool

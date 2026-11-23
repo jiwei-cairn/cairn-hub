@@ -33,16 +33,27 @@
 
 ## 快速上手
 
+> ⚠ **构建务必带 `-o`**：入口是 `package main`，裸执行 `go build` 会产出
+> `main.exe`，与 `cairn-hub.exe` 并存后极易启动到旧文件。用 `make build` 最稳。
+
 ```bash
+# 0. 构建（产物：cairn-hub / cairn-hub-admin / cairn-publish）
+make build
+
 # 1. 服务端（密钥/注册库落 -data，自动生成）
-go run ./cmd/cairn-hub -root ./ota-root -addr :8090 -data ./hub-data
+./cairn-hub -root ./ota-root -addr :8090 -data ./hub-data
 
 # 业务流程验证（暂无认证）：平台发布按钮接入前，可临时用 -anon-publish
 # 跳过写入口认证 —— 仅限联调，生产禁止。
-go run ./cmd/cairn-hub -root ./ota-root -addr :8090 -data ./hub-data -anon-publish
+make run-anon
+
+# 启动后确认对端版本（新版应返回 JSON，含 apiVersion）
+curl -s http://127.0.0.1:8090/healthz
+# {"status":"ok","server":"cairn-hub","apiVersion":1,"endpoints":[...],"anonymous":true}
+# 若这里是 404 或纯文本 → 跑的是旧二进制（devserver 或 Phase 0 种子版）
 
 # 2. 查看密钥（内容公钥 + keyId 需编译进设备侧信任列表）
-go run ./cmd/cairn-hub-admin -data ./hub-data init
+./cairn-hub-admin -data ./hub-data init
 
 # 3. 登记 enrolled 平台（平台本地生成密钥对，只登记公钥）
 go run ./cmd/cairn-hub-admin -data ./hub-data enroll \

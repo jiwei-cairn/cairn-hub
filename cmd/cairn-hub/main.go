@@ -129,6 +129,11 @@ func main() {
 	}
 
 	httpSrv := &http.Server{Handler: handler}
+	// 启动自检：把「跑的是哪个二进制」写进日志。曾出现 cairn-hub.exe 实为
+	// Phase 0 种子版（纯文本 /publish、无 /healthz）却难以察觉的情况——
+	// 直接在首行打印协议版本与端点能力，对不上就是跑错文件。
+	log.Printf("cairn-hub 启动：apiVersion=%d 端点=/publish,/publish-product,/rescan 匿名发布=%v",
+		serverAPIVersion, srv.anonPublish)
 	go func() {
 		log.Printf("cairn-hub 监听 %s （root=%s data=%s tls=%v）",
 			*addr, cairnDir, *data, *tlsCert != "")

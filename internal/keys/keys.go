@@ -3,7 +3,7 @@
 //
 // 密钥落数据目录（{data}/identity.key、content.key，0600），首次启动自动生成；
 // 私钥绝不入 git、绝不经网络发送。内容公钥 + keyId 需编译进设备侧信任列表
-//（cairn-platform internal/api/trustlist.go）。
+// （cairn-platform internal/api/trustlist.go）。
 package keys
 
 import (
@@ -18,13 +18,13 @@ import (
 
 // Store 服务端密钥组。
 type Store struct {
-	Dir            string
-	IdentityPriv   ed25519.PrivateKey
-	IdentityPub    ed25519.PublicKey
-	IdentityKeyID  string
-	ContentPriv    ed25519.PrivateKey
-	ContentPub     ed25519.PublicKey
-	ContentKeyID   string
+	Dir           string
+	IdentityPriv  ed25519.PrivateKey
+	IdentityPub   ed25519.PublicKey
+	IdentityKeyID string
+	ContentPriv   ed25519.PrivateKey
+	ContentPub    ed25519.PublicKey
+	ContentKeyID  string
 }
 
 // Ensure 加载（或首次生成）全部密钥。幂等。
@@ -44,7 +44,7 @@ func Ensure(dir string) (*Store, error) {
 }
 
 // ensureKey 单把钥匙：存在则加载（key + keyid），不存在则生成并落盘
-//（priv 0600；keyid / pub 明文，供登记与编译进信任列表）。
+// （priv 0600；keyid / pub 明文，供登记与编译进信任列表）。
 func ensureKey(dir, name string) (ed25519.PrivateKey, ed25519.PublicKey, string, error) {
 	privPath := filepath.Join(dir, name+".key")
 	idPath := filepath.Join(dir, name+".keyid")
