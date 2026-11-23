@@ -53,6 +53,8 @@ type server struct {
 	db     *gorm.DB
 	ing    *ingest.Ingester
 	window time.Duration
+	// anonPublish 写入口是否跳过认证（仅业务流程验证期；-anon-publish）。
+	anonPublish bool
 }
 
 func main() {
@@ -87,7 +89,8 @@ func main() {
 		ing: &ingest.Ingester{
 			CairnDir: cairnDir, ContentPriv: ks.ContentPriv, ContentKeyID: ks.ContentKeyID,
 		},
-		window: time.Duration(*windowS) * time.Second,
+		window:      time.Duration(*windowS) * time.Second,
+		anonPublish: *anonPublish,
 	}
 
 	// 启动重扫（尽力而为：目录有坏包不阻断启动）。
@@ -99,7 +102,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", handleHealthz)
+	mux.HandleFunc("/healthz", srv.handleHealthz)
 	// 写入口：默认认证；-anon-publish 供业务流程验证跳过（显式开关 + 启动告警）。
 	if *anonPublish {
 		log.Printf("⚠ 匿名发布已开启（/publish、/publish-product、/rescan 无认证）——仅限流程验证，生产环境禁止")
@@ -165,9 +168,33 @@ func ensureLayout(cairnDir string) error {
 	return nil
 }
 
-func handleHealthz(w http.ResponseWriter, r *http.Request) {
+// healthInfo GET /healthz 的响应：存活 + 服务端能力声明。
+//
+// 为什么要有能力声明：平台侧无法从端口判断对端是哪个版本的 hub——
+// Phase 0 的种子版 /publish 返回纯文本，Phase 1 起返回 {code,data} 信封；
+// 客户端连到旧二进制时只会得到「响应解析失败: invalid character 'p'」这类
+// 无从下手的信息。把 api 版本与端点清单明示出来，客户端可提前给出
+// 「对端版本过旧，请重新构建」的可操作提示。
+type healthInfo struct {
+	Status     string   `json:"status"`
+	Time       string   `json:"time"`
+	Server     string   `json:"server"`     // 固定 "cairn-hub"
+	APIVersion int      `json:"apiVersion"` // 发布协议版本：1 = JSON 信封（Phase 1+）
+	Endpoints  []string `json:"endpoints"`  // 已装配的写入口（含匿名状态）
+	Anonymous  bool     `json:"anonymous"`  // 写入口是否处于匿名模式（仅验证期）
+}
+
+// serverAPIVersion 当前发布协议版本。客户端据此判定对端是否可解析。
+const serverAPIVersion = 1
+
+func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	eps := []string{"/publish", "/publish-product", "/rescan"}
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"status":"ok","time":%q}`, time.Now().Format(time.RFC3339))
+	_ = json.NewEncoder(w).Encode(healthInfo{
+		Status: "ok", Time: time.Now().Format(time.RFC3339),
+		Server: "cairn-hub", APIVersion: serverAPIVersion,
+		Endpoints: eps, Anonymous: s.anonPublish,
+	})
 }
 
 func handleHelp(w http.ResponseWriter, r *http.Request) {
