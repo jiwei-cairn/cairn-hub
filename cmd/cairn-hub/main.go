@@ -187,6 +187,9 @@ type healthInfo struct {
 	APIVersion int      `json:"apiVersion"` // 发布协议版本：1 = JSON 信封（Phase 1+）
 	Endpoints  []string `json:"endpoints"`  // 已装配的写入口（含匿名状态）
 	Anonymous  bool     `json:"anonymous"`  // 写入口是否处于匿名模式（仅验证期）
+	// 内容公钥（TOFU 支持）：设备侧信任列表为空时动态获取，免编译即可验签。
+	ContentKeyID     string `json:"contentKeyId"`
+	ContentPublicKey string `json:"contentPublicKey"` // base64(ed25519)
 }
 
 // serverAPIVersion 当前发布协议版本。客户端据此判定对端是否可解析。
@@ -199,6 +202,8 @@ func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		Status: "ok", Time: time.Now().Format(time.RFC3339),
 		Server: "cairn-hub", APIVersion: serverAPIVersion,
 		Endpoints: eps, Anonymous: s.anonPublish,
+		// 内容公钥（TOFU 支持用）：设备侧信任列表为空时动态获取，免编译即可验签。
+		ContentKeyID: s.keys.ContentKeyID, ContentPublicKey: trust.EncodePublicKey(s.keys.ContentPub),
 	})
 }
 
