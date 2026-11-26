@@ -15,13 +15,14 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// Platform 注册表行。
+// Platform 注册表行。一张准入证书对应一行；再签发替换 CertID，旧文件立即失效。
 type Platform struct {
 	ID         uint   `gorm:"primaryKey"`
 	PlatformID string `gorm:"uniqueIndex;not null"`
-	PublicKey  string // base64(ed25519)
-	Scopes     string // 逗号分隔（publish-package|publish-suite|market）
-	CertJSON   string // 签发的证书全文（审计与再签发依据）
+	CertID     string // 当前有效证书 id
+	PublicKey  string // 历史字段，准入证书不再使用平台公钥
+	Scopes     string // 固定为发布软件、发布产品、市场下载
+	CertJSON   string // 签发的证书全文（审计）
 	IssuedAt   time.Time
 	ExpiresAt  time.Time
 	Revoked    bool
@@ -29,6 +30,13 @@ type Platform struct {
 	CreatedAt  time.Time `json:"-"`
 	UpdatedAt  time.Time `json:"-"`
 }
+
+// 证书登记状态。
+var (
+	ErrCertUnknown  = errors.New("证书未在本枢纽登记")
+	ErrCertRevoked  = errors.New("证书已吊销")
+	ErrCertReplaced = errors.New("证书已更换，请重新导入")
+)
 
 // Open 打开（或创建）注册库。管理 CLI 与服务端共库：
 // WAL 允许服务端持续读、管理 CLI 并发写，吊销即刻生效。
@@ -86,6 +94,24 @@ func List(db *gorm.DB) ([]Platform, error) {
 	var list []Platform
 	err := db.Order("platform_id asc").Find(&list).Error
 	return list, err
+}
+
+// CertCurrent 证书是否为该平台当前有效的一张（未吊销且 id 匹配）。
+func CertCurrent(db *gorm.DB, platformID, certID string) error {
+	p, err := Get(db, platformID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrCertUnknown
+	}
+	if err != nil {
+		return err
+	}
+	if p.Revoked {
+		return ErrCertRevoked
+	}
+	if p.CertID != certID {
+		return ErrCertReplaced
+	}
+	return nil
 }
 
 // IsRevoked 吊销态查询（不存在视为未吊销——证书验签会另行拦截）。

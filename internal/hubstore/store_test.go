@@ -1,6 +1,7 @@
 package hubstore
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -61,6 +62,17 @@ func TestEnrollRevokeList(t *testing.T) {
 	}
 	if IsRevoked(db, "site-01") {
 		t.Fatal("再登记应清除吊销态")
+	}
+
+	p.CertID = "cert-1"
+	if err := Enroll(db, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := CertCurrent(db, "site-01", "cert-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := CertCurrent(db, "site-01", "cert-old"); !errors.Is(err, ErrCertReplaced) {
+		t.Fatalf("旧证书应失效，实际 %v", err)
 	}
 
 	// 不存在的平台。

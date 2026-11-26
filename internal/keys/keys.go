@@ -55,7 +55,14 @@ func ensureKey(dir, name string) (ed25519.PrivateKey, ed25519.PublicKey, string,
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("读取 %s 失败: %w", privPath, err)
 		}
-		keyID := strings.TrimSpace(string(mustRead(idPath)))
+		idRaw, err := os.ReadFile(idPath)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("读取 %s 失败: %w", idPath, err)
+		}
+		keyID := strings.TrimSpace(string(idRaw))
+		if keyID == "" {
+			return nil, nil, "", fmt.Errorf("%s 是空的", idPath)
+		}
 		return priv, priv.Public().(ed25519.PublicKey), keyID, nil
 	} else if !os.IsNotExist(err) {
 		return nil, nil, "", err
@@ -76,9 +83,4 @@ func ensureKey(dir, name string) (ed25519.PrivateKey, ed25519.PublicKey, string,
 		return nil, nil, "", err
 	}
 	return priv, pub, keyID, nil
-}
-
-func mustRead(p string) []byte {
-	b, _ := os.ReadFile(p)
-	return b
 }
