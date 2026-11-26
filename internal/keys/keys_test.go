@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/jiwei-cairn/cairn-pkg/trust"
+	"github.com/jiwei-cairn/cairn-hub/internal/trust"
 )
 
 func TestEnsureRejectsKeyWithoutID(t *testing.T) {

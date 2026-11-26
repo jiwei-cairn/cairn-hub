@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jiwei-cairn/cairn-pkg/pack"
-	"github.com/jiwei-cairn/cairn-pkg/trust"
+	"github.com/jiwei-cairn/cairn-hub/internal/pack"
+	"github.com/jiwei-cairn/cairn-hub/internal/trust"
 )
 
 // buildTestPkg 构造一个最小合法包（内容可控，用于冲突判定）。

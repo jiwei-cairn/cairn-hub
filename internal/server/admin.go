@@ -11,11 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jiwei-cairn/cairn-hub/internal/enroll"
 	"github.com/jiwei-cairn/cairn-hub/internal/hubstore"
 	"github.com/jiwei-cairn/cairn-hub/internal/ingest"
-	"github.com/jiwei-cairn/cairn-pkg/pack"
-	"github.com/jiwei-cairn/cairn-pkg/trust"
+	"github.com/jiwei-cairn/cairn-hub/internal/pack"
 )
 
 //go:embed admin.html
@@ -27,15 +25,16 @@ func mountAdmin(mux *http.ServeMux, srv *server) {
 	})
 	mux.HandleFunc("GET /admin/", srv.handleAdminPage)
 	mux.HandleFunc("GET /admin/api/overview", srv.withAdmin(srv.handleAdminOverview))
-	mux.HandleFunc("GET /admin/api/keys", srv.withAdmin(srv.handleAdminKeys))
 	mux.HandleFunc("GET /admin/api/services", srv.withAdmin(srv.handleAdminServices))
 	mux.HandleFunc("GET /admin/api/products", srv.withAdmin(srv.handleAdminProducts))
 	mux.HandleFunc("POST /admin/api/publish", srv.withAdmin(srv.handleAdminPublish))
 	mux.HandleFunc("POST /admin/api/publish-product", srv.withAdmin(srv.handleAdminPublishProduct))
 	mux.HandleFunc("POST /admin/api/rescan", srv.withAdmin(srv.handleAdminRescan))
-	mux.HandleFunc("GET /admin/api/certs", srv.withAdmin(srv.handleAdminCerts))
-	mux.HandleFunc("POST /admin/api/certs", srv.withAdmin(srv.handleAdminIssue))
-	mux.HandleFunc("POST /admin/api/certs/revoke", srv.withAdmin(srv.handleAdminRevoke))
+	mux.HandleFunc("GET /admin/api/users", srv.withAdmin(srv.handleAdminUsers))
+	mux.HandleFunc("POST /admin/api/users", srv.withAdmin(srv.handleAdminCreateUser))
+	mux.HandleFunc("POST /admin/api/users/reset", srv.withAdmin(srv.handleAdminResetUser))
+	mux.HandleFunc("POST /admin/api/users/disable", srv.withAdmin(srv.handleAdminDisableUser))
+	mux.HandleFunc("POST /admin/api/users/delete", srv.withAdmin(srv.handleAdminDeleteUser))
 }
 
 func (s *server) handleAdminPage(w http.ResponseWriter, r *http.Request) {
@@ -92,20 +91,10 @@ type adminProduct struct {
 	Services    []string `json:"services"`
 }
 
-type adminCert struct {
-	PlatformID string    `json:"platformId"`
-	ExpiresAt  time.Time `json:"expiresAt"`
-	IssuedAt   time.Time `json:"issuedAt"`
-	Revoked    bool      `json:"revoked"`
-}
-
-func (s *server) handleAdminKeys(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]any{
-		"identityKeyId":     s.keys.IdentityKeyID,
-		"identityPublicKey": trust.EncodePublicKey(s.keys.IdentityPub),
-		"contentKeyId":      s.keys.ContentKeyID,
-		"contentPublicKey":  trust.EncodePublicKey(s.keys.ContentPub),
-	})
+type adminAccount struct {
+	Username  string    `json:"username"`
+	Disabled  bool      `json:"disabled"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 func (s *server) handleAdminPublish(w http.ResponseWriter, r *http.Request) {
@@ -146,14 +135,14 @@ func (s *server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		writeAdminErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	certs, err := s.adminCerts()
+	users, err := s.adminAccounts()
 	if err != nil {
 		writeAdminErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	active := 0
-	for _, c := range certs {
-		if !c.Revoked {
+	for _, u := range users {
+		if !u.Disabled {
 			active++
 		}
 	}
@@ -161,8 +150,8 @@ func (s *server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"anonymous":   s.anonPublish,
 		"packages":    len(svcs),
 		"products":    len(prods),
-		"certs":       len(certs),
-		"certsActive": active,
+		"users":       len(users),
+		"usersActive": active,
 	})
 }
 
@@ -193,67 +182,99 @@ func (s *server) handleAdminRescan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, res)
 }
 
-func (s *server) handleAdminCerts(w http.ResponseWriter, r *http.Request) {
-	certs, err := s.adminCerts()
+func (s *server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.adminAccounts()
 	if err != nil {
 		writeAdminErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, certs)
+	writeJSON(w, users)
 }
 
-func (s *server) handleAdminIssue(w http.ResponseWriter, r *http.Request) {
+func (s *server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string `json:"name"`
-		Days int    `json:"days"`
+		Username string `json:"username"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeAdminErr(w, http.StatusBadRequest, "请求体不是 JSON")
 		return
 	}
-	days := req.Days
-	if days == 0 {
-		days = 365
-	}
-	issued, err := enroll.Issue(s.db, s.keys.IdentityPriv, s.keys.IdentityKeyID, req.Name, days, time.Now().UTC())
+	plain, err := hubstore.CreateAccount(s.db, req.Username)
 	if err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, enroll.ErrBadName) || errors.Is(err, enroll.ErrBadDays) {
-			status = http.StatusBadRequest
-		}
-		writeAdminErr(w, status, err.Error())
+		writeAdminErr(w, accountStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{
-		"platformId": issued.Cert.PlatformID,
-		"expiresAt":  issued.Cert.ExpiresAt,
-		"cert":       string(issued.Raw),
-	})
+	writeJSON(w, map[string]any{"username": strings.TrimSpace(req.Username), "password": plain})
 }
 
-func (s *server) handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name string `json:"name"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		writeAdminErr(w, http.StatusBadRequest, "请求体不是 JSON")
-		return
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		writeAdminErr(w, http.StatusBadRequest, "缺少平台名")
-		return
-	}
-	ok, err := hubstore.Revoke(s.db, name)
-	if err != nil {
-		writeAdminErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+func (s *server) handleAdminResetUser(w http.ResponseWriter, r *http.Request) {
+	name, ok := readUsername(w, r)
 	if !ok {
-		writeAdminErr(w, http.StatusNotFound, "没有处于有效状态的证书："+name)
 		return
 	}
-	writeJSON(w, map[string]any{"platformId": name, "revoked": true})
+	plain, err := hubstore.ResetAccountPassword(s.db, name)
+	if err != nil {
+		writeAdminErr(w, accountStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"username": name, "password": plain})
+}
+
+func (s *server) handleAdminDisableUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Disabled bool   `json:"disabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeAdminErr(w, http.StatusBadRequest, "请求体不是 JSON")
+		return
+	}
+	if err := hubstore.SetAccountDisabled(s.db, req.Username, req.Disabled); err != nil {
+		writeAdminErr(w, accountStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"username": strings.TrimSpace(req.Username), "disabled": req.Disabled})
+}
+
+func (s *server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	name, ok := readUsername(w, r)
+	if !ok {
+		return
+	}
+	if err := hubstore.DeleteAccount(s.db, name); err != nil {
+		writeAdminErr(w, accountStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"username": name, "deleted": true})
+}
+
+func readUsername(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var req struct {
+		Username string `json:"username"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeAdminErr(w, http.StatusBadRequest, "请求体不是 JSON")
+		return "", false
+	}
+	name := strings.TrimSpace(req.Username)
+	if name == "" {
+		writeAdminErr(w, http.StatusBadRequest, "缺少用户名")
+		return "", false
+	}
+	return name, true
+}
+
+func accountStatus(err error) int {
+	switch {
+	case errors.Is(err, hubstore.ErrBadUsername), errors.Is(err, hubstore.ErrReservedUsername):
+		return http.StatusBadRequest
+	case errors.Is(err, hubstore.ErrAccountExists):
+		return http.StatusConflict
+	case errors.Is(err, hubstore.ErrAccountNotFound):
+		return http.StatusNotFound
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 func (s *server) adminServices() ([]adminService, error) {
@@ -303,16 +324,14 @@ func (s *server) adminProducts() ([]adminProduct, error) {
 	return out, nil
 }
 
-func (s *server) adminCerts() ([]adminCert, error) {
-	list, err := hubstore.List(s.db)
+func (s *server) adminAccounts() ([]adminAccount, error) {
+	list, err := hubstore.ListAccounts(s.db)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]adminCert, 0, len(list))
-	for _, p := range list {
-		out = append(out, adminCert{
-			PlatformID: p.PlatformID, ExpiresAt: p.ExpiresAt, IssuedAt: p.IssuedAt, Revoked: p.Revoked,
-		})
+	out := make([]adminAccount, 0, len(list))
+	for _, a := range list {
+		out = append(out, adminAccount{Username: a.Username, Disabled: a.Disabled, CreatedAt: a.CreatedAt})
 	}
 	return out, nil
 }

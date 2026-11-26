@@ -88,7 +88,7 @@
 <body>
 <header>
   <h1>cairn-hub 管理</h1>
-  <p>查看密钥，发布微服务和产品，签发平台准入证书。</p>
+  <p>发布微服务和产品，管理供平台升级和发布使用的业务账户。</p>
 </header>
 <main>
   <section id="login">
@@ -101,7 +101,7 @@
       <button class="primary" type="submit">进入</button>
     </form>
     <p id="login-err" class="err"></p>
-    <p class="muted">口令在 hub 启动日志里，或写在数据目录的 admin.token。它和平台导入的准入证书不是同一把。</p>
+    <p class="muted">口令在每次启动时重新生成，写在启动日志和数据目录的 admin.token。业务账户不能打开本页。</p>
   </section>
 
   <div id="app" class="hidden">
@@ -113,10 +113,10 @@
       <div class="stats" style="margin-top:12px">
         <div class="stat"><b id="n-pkg">–</b><span>微服务包</span></div>
         <div class="stat"><b id="n-prod">–</b><span>产品套件</span></div>
-        <div class="stat"><b id="n-cert">–</b><span>有效证书</span></div>
-        <div class="stat"><b id="n-mode">–</b><span>发布校验</span></div>
+        <div class="stat"><b id="n-user">–</b><span>有效账户</span></div>
+        <div class="stat"><b id="n-mode">–</b><span>升级与发布</span></div>
       </div>
-      <div id="anon" class="banner hidden">当前以匿名模式运行，发布和市场下载不校验证书。正式环境不要使用这个开关。</div>
+      <div id="anon" class="banner hidden">当前以匿名模式运行，升级和发布不校验业务账户。正式环境不要使用这个开关。</div>
       <p id="scan-msg" class="muted"></p>
     </section>
 
@@ -156,43 +156,20 @@
     </section>
 
     <section>
-      <h2>密钥</h2>
-      <p class="muted">启动时自动生成，私钥只留在数据目录。内容公钥和 keyId 需要放进设备侧信任列表。</p>
-      <div class="key-block">
-        <div class="row" style="justify-content: space-between; align-items: center;">
-          <label>身份根密钥 <span id="identity-key-id"></span></label>
-          <button type="button" data-copy="identity-pub">复制公钥</button>
-        </div>
-        <pre class="key" id="identity-pub"></pre>
-      </div>
-      <div class="key-block">
-        <div class="row" style="justify-content: space-between; align-items: center;">
-          <label>内容签名密钥 <span id="content-key-id"></span></label>
-          <button type="button" data-copy="content-pub">复制公钥</button>
-        </div>
-        <pre class="key" id="content-pub"></pre>
-      </div>
-    </section>
-
-    <section>
-      <h2>准入证书</h2>
-      <form id="issue-form" class="row">
+      <h2>业务账户</h2>
+      <p class="muted">这些账户不能打开本页。把用户名和口令填到平台「设置 → 远程升级服务器」，该平台才能远程升级和发布。市场访问不需要账户。</p>
+      <form id="user-form" class="row">
         <div class="field">
-          <label for="cert-name">平台名</label>
-          <input id="cert-name" required placeholder="site-01" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}">
+          <label for="user-name">用户名</label>
+          <input id="user-name" required placeholder="site-01" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}">
         </div>
-        <div class="field narrow">
-          <label for="cert-days">有效天数</label>
-          <input id="cert-days" type="number" min="1" max="3650" value="365">
-        </div>
-        <button class="primary" type="submit">签发</button>
+        <button class="primary" type="submit">添加</button>
       </form>
-      <div id="issued" class="banner hidden"></div>
+      <div id="user-secret" class="banner hidden"></div>
       <table style="margin-top:14px">
-        <thead><tr><th>平台</th><th>状态</th><th>到期</th><th></th></tr></thead>
-        <tbody id="cert-body"></tbody>
+        <thead><tr><th>用户名</th><th>状态</th><th>创建时间</th><th></th></tr></thead>
+        <tbody id="user-body"></tbody>
       </table>
-      <p class="muted">下载的文件到平台「设置 → 远程升级 → 准入证书」导入。同一名字再次签发后，旧文件失效。</p>
     </section>
   </div>
 </main>
@@ -242,22 +219,17 @@ function emptyRow(cols, text) {
 }
 
 async function loadAll() {
-  const [ov, svcs, prods, certs, keys] = await Promise.all([
+  const [ov, svcs, prods, users] = await Promise.all([
     api('/admin/api/overview'),
     api('/admin/api/services'),
     api('/admin/api/products'),
-    api('/admin/api/certs'),
-    api('/admin/api/keys'),
+    api('/admin/api/users'),
   ]);
   $('n-pkg').textContent = ov.packages;
   $('n-prod').textContent = ov.products;
-  $('n-cert').textContent = ov.certsActive;
-  $('n-mode').textContent = ov.anonymous ? '匿名' : '证书';
+  $('n-user').textContent = ov.usersActive;
+  $('n-mode').textContent = ov.anonymous ? '匿名' : '账户';
   show('anon', !!ov.anonymous);
-  $('identity-key-id').textContent = keys.identityKeyId;
-  $('identity-pub').textContent = keys.identityPublicKey;
-  $('content-key-id').textContent = keys.contentKeyId;
-  $('content-pub').textContent = keys.contentPublicKey;
   $('svc-body').innerHTML = (svcs.length ? svcs.map((s) =>
     '<tr><td>' + esc(s.displayName || s.name) + '</td><td>' + esc(s.version) +
     '</td><td>' + esc(s.os) + '</td><td>' + esc(s.arch) + '</td><td>' +
@@ -267,12 +239,21 @@ async function loadAll() {
     '<tr><td>' + esc(p.name) + '</td><td>' + esc(p.version) + '</td><td>' +
     esc(p.displayName || '–') + '</td><td>' + esc((p.services || []).join('、') || '–') + '</td></tr>'
   ) : [emptyRow(4, '还没有收纳的产品')]).join('');
-  $('cert-body').innerHTML = (certs.length ? certs.map((c) =>
-    '<tr><td>' + esc(c.platformId) + '</td><td>' + (c.revoked ? '已吊销' : '有效') +
-    '</td><td>' + fmtTime(c.expiresAt) + '</td><td>' +
-    (c.revoked ? '' : '<button type="button" class="danger" data-revoke="' + esc(c.platformId) + '">吊销</button>') +
+  $('user-body').innerHTML = (users.length ? users.map((u) =>
+    '<tr><td>' + esc(u.username) + '</td><td>' + (u.disabled ? '已停用' : '有效') +
+    '</td><td>' + fmtTime(u.createdAt) + '</td><td>' +
+    '<button type="button" data-reset="' + esc(u.username) + '">重置口令</button> ' +
+    '<button type="button" data-disable="' + esc(u.username) + '" data-off="' + (u.disabled ? '0' : '1') + '">' +
+    (u.disabled ? '启用' : '停用') + '</button> ' +
+    '<button type="button" class="danger" data-delete="' + esc(u.username) + '">删除</button>' +
     '</td></tr>'
-  ) : [emptyRow(4, '还没有签发的证书')]).join('');
+  ) : [emptyRow(4, '还没有业务账户')]).join('');
+}
+
+function showSecret(name, password) {
+  const box = $('user-secret');
+  box.classList.remove('hidden');
+  box.innerHTML = '账户 <b>' + esc(name) + '</b> 的口令只显示这一次，请填到平台的远程升级服务器设置：<pre class="key">' + esc(password) + '</pre>';
 }
 
 $('login-form').addEventListener('submit', async (ev) => {
@@ -312,21 +293,6 @@ function bindUpload(formId, inputId, path) {
 bindUpload('pub-pkg', 'pkg-file', '/admin/api/publish');
 bindUpload('pub-prod', 'prod-file', '/admin/api/publish-product');
 
-document.body.addEventListener('click', async (ev) => {
-  const id = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-copy');
-  if (!id) return;
-  const text = $(id).textContent || '';
-  const btn = ev.target;
-  const prev = btn.textContent;
-  try {
-    await navigator.clipboard.writeText(text);
-    btn.textContent = '已复制';
-  } catch (e) {
-    btn.textContent = '请手动复制';
-  }
-  setTimeout(() => { btn.textContent = prev; }, 1200);
-});
-
 $('rescan').addEventListener('click', async () => {
   $('scan-msg').textContent = '正在扫描…';
   try {
@@ -338,47 +304,61 @@ $('rescan').addEventListener('click', async () => {
   }
 });
 
-$('issue-form').addEventListener('submit', async (ev) => {
+$('user-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  const name = $('cert-name').value.trim();
-  const days = Number($('cert-days').value || 365);
+  const username = $('user-name').value.trim();
   try {
-    const r = await api('/admin/api/certs', {
+    const r = await api('/admin/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, days }),
+      body: JSON.stringify({ username }),
     });
-    const box = $('issued');
-    box.classList.remove('hidden');
-    box.innerHTML = '已签发 <b>' + esc(r.platformId) + '</b>，有效至 ' + fmtTime(r.expiresAt) +
-      '。<button type="button" id="dl" style="margin-left:8px">下载证书</button>';
-    $('dl').onclick = () => {
-      const blob = new Blob([r.cert], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = r.platformId + '.cert.json';
-      a.click();
-      URL.revokeObjectURL(a.href);
-    };
+    showSecret(r.username, r.password);
+    $('user-name').value = '';
     await loadAll();
   } catch (e) {
-    const box = $('issued');
+    const box = $('user-secret');
     box.classList.remove('hidden');
     box.innerHTML = '<span class="err">' + esc(e.message) + '</span>';
   }
 });
 
-$('cert-body').addEventListener('click', async (ev) => {
-  const name = ev.target && ev.target.getAttribute('data-revoke');
-  if (!name) return;
-  if (!confirm('吊销 ' + name + ' ？该平台将不能再发布或下载市场。')) return;
+$('user-body').addEventListener('click', async (ev) => {
+  const btn = ev.target;
+  if (!btn || !btn.getAttribute) return;
+  const reset = btn.getAttribute('data-reset');
+  const disable = btn.getAttribute('data-disable');
+  const del = btn.getAttribute('data-delete');
   try {
-    await api('/admin/api/certs/revoke', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
-    });
-    await loadAll();
+    if (reset) {
+      const r = await api('/admin/api/users/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: reset }),
+      });
+      showSecret(r.username, r.password);
+      return;
+    }
+    if (disable) {
+      const off = btn.getAttribute('data-off') === '1';
+      if (off && !confirm('停用 ' + disable + ' ？该平台将不能再升级或发布。')) return;
+      await api('/admin/api/users/disable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: disable, disabled: off }),
+      });
+      await loadAll();
+      return;
+    }
+    if (del) {
+      if (!confirm('删除 ' + del + ' ？该平台将不能再升级或发布。')) return;
+      await api('/admin/api/users/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: del }),
+      });
+      await loadAll();
+    }
   } catch (e) {
     alert(e.message);
   }

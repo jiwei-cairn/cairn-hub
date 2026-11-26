@@ -27,8 +27,8 @@ func TestEnsureCreatesAndReloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created || again != token {
-		t.Fatal("再次启动应沿用同一口令")
+	if !created || again == "" || again == token {
+		t.Fatal("再次启动应更换口令")
 	}
 	forced, created, err := Ensure(dir, "from-flag")
 	if err != nil {

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jiwei-cairn/cairn-pkg/pack"
-	"github.com/jiwei-cairn/cairn-pkg/trust"
+	"github.com/jiwei-cairn/cairn-hub/internal/pack"
+	"github.com/jiwei-cairn/cairn-hub/internal/trust"
 )
 
 // Reindex 全量重扫：重建三份 index.json。

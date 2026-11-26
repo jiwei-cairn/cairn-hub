@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/jiwei-cairn/cairn-pkg/pack"
+	"github.com/jiwei-cairn/cairn-hub/internal/pack"
 )
 
 /* ═══════════════════ 产品发布（.cairnproduct，scope: publish-suite） ═══════════════════ */

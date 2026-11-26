@@ -18,8 +18,14 @@ import (
 //	corrupt   包响应截断一半（验证完整性校验与重试）
 //	slow      限速 ~10KB/s（验证超时）
 //	500       直接 500
-func withFaultInjection(cairnDir string, next http.Handler) http.Handler {
+func withFaultInjection(cairnDir string, next http.Handler, gate func(*http.Request) error) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gate != nil && strings.HasPrefix(r.URL.Path, "/cairn/") {
+			if err := gate(r); err != nil {
+				writeAccessErr(w, err)
+				return
+			}
+		}
 		fault := r.URL.Query().Get("fault")
 		if fault == "" || !strings.HasPrefix(r.URL.Path, "/cairn/") {
 			next.ServeHTTP(w, r)

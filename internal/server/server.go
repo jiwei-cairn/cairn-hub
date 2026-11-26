@@ -2,13 +2,12 @@
 //
 // 通道与信任方向：
 //
-//	写  POST /publish、/publish-product、/rescan —— 出示 hub 签发的准入证书。
-//	市场 GET /v1/market/** —— 同一张证书。
-//	设备 GET /cairn/** —— 纯静态托管（原生 Range），远程升级不走这张证书。
-//	管理 /admin/ —— 管理口令。查看密钥、发布包、签发和吊销都在这里完成。
+//	写  POST /publish、/publish-product、/rescan —— 业务账户（HTTP Basic）。
+//	升级 GET /cairn/** —— 同一业务账户。静态文件，原生 Range。
+//	市场 GET /v1/market/** —— 公开，不校验账户。
+//	管理 /admin/ —— 管理口令。每次启动更换。只有管理员能打开管理页。
 //
-// 密钥与注册表落数据目录（identity.key / content.key / hub.db），
-// 私钥 0600、绝不入 git、绝不经网络发送。
+// 内容签名密钥落数据目录（content.key，0600），私钥绝不入 git、绝不经网络发送。
 package server
 
 import (
@@ -31,7 +30,7 @@ import (
 	"github.com/jiwei-cairn/cairn-hub/internal/hubstore"
 	"github.com/jiwei-cairn/cairn-hub/internal/ingest"
 	"github.com/jiwei-cairn/cairn-hub/internal/keys"
-	"github.com/jiwei-cairn/cairn-pkg/trust"
+	"github.com/jiwei-cairn/cairn-hub/internal/trust"
 
 	"gorm.io/gorm"
 )
@@ -97,7 +96,12 @@ func Run(cfg Config) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", srv.handleHealthz)
-	mux.Handle("GET /cairn/", http.StripPrefix("/cairn/", http.FileServer(http.Dir(cairnDir))))
+	cairnFiles := http.StripPrefix("/cairn/", http.FileServer(http.Dir(cairnDir)))
+	if cfg.AnonPublish {
+		mux.Handle("GET /cairn/", cairnFiles)
+	} else {
+		mux.Handle("GET /cairn/", srv.withAccessHandler(cairnFiles))
+	}
 	mountPublish(mux, srv, cfg.AnonPublish)
 	mountAdmin(mux, srv)
 	mux.HandleFunc("GET /{$}", handleHelp)
@@ -105,7 +109,11 @@ func Run(cfg Config) error {
 	var handler http.Handler = mux
 	if cfg.Faults {
 		log.Printf("⚠ 故障注入已开启（/cairn?fault=bad-hash|corrupt|slow|500）——仅限开发验证")
-		handler = withFaultInjection(cairnDir, mux)
+		var gate func(*http.Request) error
+		if !cfg.AnonPublish {
+			gate = srv.checkAccess
+		}
+		handler = withFaultInjection(cairnDir, mux, gate)
 	}
 
 	ln, err := net.Listen("tcp", cfg.Addr)
@@ -123,9 +131,7 @@ func Run(cfg Config) error {
 		APIVersion, srv.anonPublish, cfg.Faults)
 	if adminCreated {
 		log.Printf("管理口令已写入 %s", admintoken.Path(cfg.Data))
-		log.Printf("管理口令（仅本次新建时打印）: %s", adminPass)
-	} else if strings.TrimSpace(cfg.AdminToken) == "" {
-		log.Printf("管理口令沿用 %s", admintoken.Path(cfg.Data))
+		log.Printf("管理口令（本次启动）: %s", adminPass)
 	}
 
 	errCh := make(chan error, 1)
@@ -168,18 +174,17 @@ func Run(cfg Config) error {
 
 func mountPublish(mux *http.ServeMux, srv *server, anon bool) {
 	market := http.StripPrefix("/v1/market/", http.FileServer(http.Dir(srv.ing.CairnDir)))
+	mux.Handle("GET /v1/market/", market)
 	if anon {
-		log.Printf("⚠ 匿名发布已开启（/publish、/publish-product、/rescan、/v1/market 无证书）——仅限流程验证，生产环境禁止")
+		log.Printf("⚠ 匿名模式已开启（/publish、/publish-product、/rescan、/cairn 不校验业务账户）——仅限流程验证，生产环境禁止")
 		mux.HandleFunc("POST /publish", srv.handlePublish)
 		mux.HandleFunc("POST /publish-product", srv.handlePublishProduct)
 		mux.HandleFunc("POST /rescan", srv.handleRescan)
-		mux.Handle("GET /v1/market/", market)
 		return
 	}
 	mux.HandleFunc("POST /publish", srv.withAccess(srv.handlePublish))
 	mux.HandleFunc("POST /publish-product", srv.withAccess(srv.handlePublishProduct))
 	mux.HandleFunc("POST /rescan", srv.withAccess(srv.handleRescan))
-	mux.Handle("GET /v1/market/", srv.withAccessHandler(market))
 }
 
 func ensureLayout(cairnDir string) error {
@@ -232,12 +237,12 @@ func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func handleHelp(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, `cairn-hub
   GET  /healthz            存活探针
-  GET  /cairn/**           静态托管（Range 支持，设备 OTA 拉取）
-  GET  /admin/             管理页：密钥、发布、签发、吊销
-  POST /publish            平台发布 .cairnpkg（请求头 X-Cairn-Cert）
-  POST /publish-product    平台发布 .cairnproduct（同一张证书）
-  POST /rescan             平台重扫（同一张证书）
-  GET  /v1/market/**       市场清单与包下载（同一张证书）
+  GET  /cairn/**           升级清单与包（业务账户，Range 支持）
+  GET  /admin/             管理页（仅管理员口令）
+  POST /publish            平台发布 .cairnpkg（业务账户）
+  POST /publish-product    平台发布 .cairnproduct（业务账户）
+  POST /rescan             平台重扫（业务账户）
+  GET  /v1/market/**       市场清单与包下载（公开）
   故障注入需启动时加 -faults，附加在 /cairn 请求上：
        ?fault=bad-hash|corrupt|slow|500
 `)

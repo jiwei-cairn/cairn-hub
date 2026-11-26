@@ -22,8 +22,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/jiwei-cairn/cairn-pkg/pack"
-	"github.com/jiwei-cairn/cairn-pkg/trust"
+	"github.com/jiwei-cairn/cairn-hub/internal/pack"
+	"github.com/jiwei-cairn/cairn-hub/internal/trust"
 )
 
 // ErrConflict 同四元组已存在且内容不同。

@@ -4,7 +4,6 @@ go 1.24
 
 require (
 	github.com/glebarez/sqlite v1.11.0
-	github.com/jiwei-cairn/cairn-pkg v0.0.0
 	gorm.io/gorm v1.25.12
 )
 
@@ -23,6 +22,3 @@ require (
 	modernc.org/memory v1.5.0 // indirect
 	modernc.org/sqlite v1.23.1 // indirect
 )
-
-// cairn-pkg 尚未发布：本地兄弟目录 replace（模块发布后移除，改用正式版本）。
-replace github.com/jiwei-cairn/cairn-pkg => ../cairn-pkg

@@ -15,10 +15,15 @@ import (
 	"github.com/jiwei-cairn/cairn-hub/internal/hubstore"
 	"github.com/jiwei-cairn/cairn-hub/internal/ingest"
 	"github.com/jiwei-cairn/cairn-hub/internal/keys"
-	"github.com/jiwei-cairn/cairn-pkg/pack"
+	"github.com/jiwei-cairn/cairn-hub/internal/pack"
 )
 
 func newAdminServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return newTestHub(t, true)
+}
+
+func newTestHub(t *testing.T, anon bool) *httptest.Server {
 	t.Helper()
 	dir := t.TempDir()
 	ks, err := keys.Ensure(filepath.Join(dir, "data"))
@@ -34,19 +39,29 @@ func newAdminServer(t *testing.T) *httptest.Server {
 	if err := os.MkdirAll(filepath.Join(cairn, "services"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(cairn, "hello.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	srv := &server{
 		keys: ks, db: db,
 		ing: &ingest.Ingester{
 			CairnDir: cairn, ContentPriv: ks.ContentPriv, ContentKeyID: ks.ContentKeyID,
 		},
-		adminToken: "test-token",
+		anonPublish: anon,
+		adminToken:  "test-token",
 	}
 	if _, err := srv.ing.Reindex(); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
 	mountAdmin(mux, srv)
-	mountPublish(mux, srv, true)
+	cairnFiles := http.StripPrefix("/cairn/", http.FileServer(http.Dir(cairn)))
+	if anon {
+		mux.Handle("GET /cairn/", cairnFiles)
+	} else {
+		mux.Handle("GET /cairn/", srv.withAccessHandler(cairnFiles))
+	}
+	mountPublish(mux, srv, anon)
 	mux.HandleFunc("GET /healthz", srv.handleHealthz)
 	return httptest.NewServer(mux)
 }
@@ -76,7 +91,7 @@ func adminDo(t *testing.T, srv *httptest.Server, method, path, token string, bod
 	return resp
 }
 
-func TestAdminPageAndCerts(t *testing.T) {
+func TestAdminPageAndUsers(t *testing.T) {
 	srv := newAdminServer(t)
 	defer srv.Close()
 
@@ -101,42 +116,45 @@ func TestAdminPageAndCerts(t *testing.T) {
 		t.Fatalf("概览 %d", ov.StatusCode)
 	}
 
-	issued := adminDo(t, srv, http.MethodPost, "/admin/api/certs", "test-token", map[string]any{
-		"name": "site-01", "days": 30,
+	issued := adminDo(t, srv, http.MethodPost, "/admin/api/users", "test-token", map[string]any{
+		"username": "site-01",
 	})
 	defer issued.Body.Close()
 	if issued.StatusCode != http.StatusOK {
-		t.Fatalf("签发 %d", issued.StatusCode)
+		body, _ := io.ReadAll(issued.Body)
+		t.Fatalf("添加账户 %d %s", issued.StatusCode, body)
 	}
 	var env struct {
 		Code int `json:"code"`
 		Data struct {
-			PlatformID string `json:"platformId"`
-			Cert       string `json:"cert"`
+			Username string `json:"username"`
+			Password string `json:"password"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(issued.Body).Decode(&env); err != nil {
 		t.Fatal(err)
 	}
-	if env.Code != 0 || env.Data.PlatformID != "site-01" || env.Data.Cert == "" {
-		t.Fatalf("签发结果不符: %+v", env)
+	if env.Code != 0 || env.Data.Username != "site-01" || env.Data.Password == "" {
+		t.Fatalf("添加结果不符: %+v", env)
 	}
 
-	revoked := adminDo(t, srv, http.MethodPost, "/admin/api/certs/revoke", "test-token", map[string]any{"name": "site-01"})
-	defer revoked.Body.Close()
-	if revoked.StatusCode != http.StatusOK {
-		t.Fatalf("吊销 %d", revoked.StatusCode)
+	disabled := adminDo(t, srv, http.MethodPost, "/admin/api/users/disable", "test-token", map[string]any{
+		"username": "site-01", "disabled": true,
+	})
+	defer disabled.Body.Close()
+	if disabled.StatusCode != http.StatusOK {
+		t.Fatalf("停用 %d", disabled.StatusCode)
 	}
-	list := adminDo(t, srv, http.MethodGet, "/admin/api/certs", "test-token", nil)
+	list := adminDo(t, srv, http.MethodGet, "/admin/api/users", "test-token", nil)
 	defer list.Body.Close()
-	var certs struct {
-		Data []adminCert `json:"data"`
+	var users struct {
+		Data []adminAccount `json:"data"`
 	}
-	if err := json.NewDecoder(list.Body).Decode(&certs); err != nil {
+	if err := json.NewDecoder(list.Body).Decode(&users); err != nil {
 		t.Fatal(err)
 	}
-	if len(certs.Data) != 1 || !certs.Data[0].Revoked {
-		t.Fatalf("吊销后列表不符: %+v", certs.Data)
+	if len(users.Data) != 1 || !users.Data[0].Disabled || users.Data[0].Username != "site-01" {
+		t.Fatalf("停用后列表不符: %+v", users.Data)
 	}
 }
 
@@ -173,33 +191,14 @@ func TestHealthzAndPublishMethod(t *testing.T) {
 	}
 }
 
-func TestAdminKeysAndPublish(t *testing.T) {
+func TestAdminPublish(t *testing.T) {
 	srv := newAdminServer(t)
 	defer srv.Close()
 
-	denied := adminDo(t, srv, http.MethodGet, "/admin/api/keys", "", nil)
+	denied := adminDo(t, srv, http.MethodGet, "/admin/api/users", "", nil)
 	defer denied.Body.Close()
 	if denied.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("无口令查看密钥应 401，实际 %d", denied.StatusCode)
-	}
-
-	keysResp := adminDo(t, srv, http.MethodGet, "/admin/api/keys", "test-token", nil)
-	defer keysResp.Body.Close()
-	if keysResp.StatusCode != http.StatusOK {
-		t.Fatalf("密钥 %d", keysResp.StatusCode)
-	}
-	var keysEnv struct {
-		Data struct {
-			IdentityKeyID    string `json:"identityKeyId"`
-			ContentKeyID     string `json:"contentKeyId"`
-			ContentPublicKey string `json:"contentPublicKey"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(keysResp.Body).Decode(&keysEnv); err != nil {
-		t.Fatal(err)
-	}
-	if keysEnv.Data.IdentityKeyID == "" || keysEnv.Data.ContentKeyID == "" || keysEnv.Data.ContentPublicKey == "" {
-		t.Fatalf("密钥响应不完整: %+v", keysEnv.Data)
+		t.Fatalf("无口令查看账户应 401，实际 %d", denied.StatusCode)
 	}
 
 	dir := t.TempDir()
@@ -239,6 +238,86 @@ func TestAdminKeysAndPublish(t *testing.T) {
 	}
 	if len(svcs.Data) != 1 || svcs.Data[0].Name != "demo" {
 		t.Fatalf("发布后服务列表不符: %+v", svcs.Data)
+	}
+}
+
+func TestBusinessAccountGatesUpgradeAndPublish(t *testing.T) {
+	srv := newTestHub(t, false)
+	defer srv.Close()
+
+	created := adminDo(t, srv, http.MethodPost, "/admin/api/users", "test-token", map[string]any{"username": "site-01"})
+	defer created.Body.Close()
+	var env struct {
+		Data struct {
+			Password string `json:"password"`
+		} `json:"data"`
+	}
+	if created.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(created.Body)
+		t.Fatalf("添加账户 %d %s", created.StatusCode, body)
+	}
+	if err := json.NewDecoder(created.Body).Decode(&env); err != nil {
+		t.Fatal(err)
+	}
+
+	open := srv.Client().Get
+	market, err := open(srv.URL + "/v1/market/hello.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer market.Body.Close()
+	if market.StatusCode != http.StatusOK {
+		t.Fatalf("市场应公开，实际 %d", market.StatusCode)
+	}
+
+	upgrade, err := open(srv.URL + "/cairn/hello.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgrade.Body.Close()
+	if upgrade.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("无账户升级应 401，实际 %d", upgrade.StatusCode)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/cairn/hello.txt", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("site-01", env.Data.Password)
+	okResp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("正确账户升级应 200，实际 %d", okResp.StatusCode)
+	}
+
+	pub, err := http.NewRequest(http.MethodPost, srv.URL+"/publish", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubResp, err := srv.Client().Do(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubResp.Body.Close()
+	if pubResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("无账户发布应 401，实际 %d", pubResp.StatusCode)
+	}
+
+	disabled := adminDo(t, srv, http.MethodPost, "/admin/api/users/disable", "test-token", map[string]any{
+		"username": "site-01", "disabled": true,
+	})
+	defer disabled.Body.Close()
+	req.SetBasicAuth("site-01", env.Data.Password)
+	blocked, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocked.Body.Close()
+	if blocked.StatusCode != http.StatusForbidden {
+		t.Fatalf("停用账户升级应 403，实际 %d", blocked.StatusCode)
 	}
 }
 

@@ -1,13 +1,10 @@
 package server
 
 import (
-	"encoding/base64"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/jiwei-cairn/cairn-hub/internal/hubstore"
-	"github.com/jiwei-cairn/cairn-pkg/trust"
 )
 
 type accessError struct {
@@ -17,23 +14,23 @@ type accessError struct {
 
 func (e *accessError) Error() string { return e.msg }
 
-// checkAccess 校验 X-Cairn-Cert：本枢纽签名、在有效期内、未吊销、且是当前签发的那一张。
+// checkAccess 校验业务账户的 HTTP Basic 认证。管理页口令不能走这条通道。
 func (s *server) checkAccess(r *http.Request) error {
-	raw, err := base64.StdEncoding.DecodeString(r.Header.Get(trust.HeaderCert))
-	if err != nil || len(raw) == 0 {
-		return &accessError{http.StatusUnauthorized, "缺少或损坏的证书头 " + trust.HeaderCert}
+	user, pass, ok := r.BasicAuth()
+	if !ok || user == "" {
+		return &accessError{http.StatusUnauthorized, "需要业务账户"}
 	}
-	cert, err := trust.ParseAccessCert(raw)
-	if err != nil {
-		return &accessError{http.StatusUnauthorized, err.Error()}
+	err := hubstore.Authenticate(s.db, user, pass)
+	if err == nil {
+		return nil
 	}
-	if err := cert.Verify(s.keys.IdentityPub, time.Now()); err != nil {
-		return &accessError{http.StatusUnauthorized, "证书无效: " + err.Error()}
-	}
-	if err := hubstore.CertCurrent(s.db, cert.PlatformID, cert.ID); err != nil {
+	if errors.Is(err, hubstore.ErrAccountDisabled) {
 		return &accessError{http.StatusForbidden, err.Error()}
 	}
-	return nil
+	if errors.Is(err, hubstore.ErrAccountUnknown) {
+		return &accessError{http.StatusUnauthorized, err.Error()}
+	}
+	return &accessError{http.StatusInternalServerError, "账户校验失败"}
 }
 
 func (s *server) withAccess(next http.HandlerFunc) http.HandlerFunc {
@@ -59,8 +56,12 @@ func (s *server) withAccessHandler(next http.Handler) http.Handler {
 func writeAccessErr(w http.ResponseWriter, err error) {
 	var ae *accessError
 	if errors.As(err, &ae) {
+		if ae.status == http.StatusUnauthorized {
+			w.Header().Set("WWW-Authenticate", `Basic realm="cairn-hub"`)
+		}
 		http.Error(w, ae.msg, ae.status)
 		return
 	}
+	w.Header().Set("WWW-Authenticate", `Basic realm="cairn-hub"`)
 	http.Error(w, err.Error(), http.StatusUnauthorized)
 }
