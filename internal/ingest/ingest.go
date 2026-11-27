@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/jiwei-cairn/cairn-hub/internal/pack"
@@ -49,15 +50,20 @@ type ReindexResult struct {
 	Skipped  int `json:"skipped"`  // 跳过的不合规条目（服务包 + 产品包合计）
 }
 
-// Ingester 发布器。
+// Ingester 发布器。写操作（发布/重扫/重签）经 mu 串行化：
+// 它们共享目录树与清单的固定名临时文件，并发执行会互相覆盖。
 type Ingester struct {
 	CairnDir     string // 静态根下的 cairn/ 目录
 	ContentPriv  ed25519.PrivateKey
 	ContentKeyID string
+
+	mu sync.Mutex
 }
 
 // Publish 处理一个已落在本地的上传包文件。
 func (g *Ingester) Publish(pkgPath string) (*Result, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	p, err := pack.Open(pkgPath)
 	if err != nil {
 		return nil, fmt.Errorf("包校验失败: %w", err)
@@ -95,7 +101,7 @@ func (g *Ingester) Publish(pkgPath string) (*Result, error) {
 		_ = os.Remove(signed)
 		return nil, err
 	}
-	if _, err := g.Reindex(); err != nil {
+	if _, err := g.reindex(); err != nil {
 		return nil, fmt.Errorf("落位成功但清单重建失败（可经 /rescan 修复）: %w", err)
 	}
 	return g.resultFor(dst, m, canonical, false)

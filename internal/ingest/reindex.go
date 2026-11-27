@@ -17,6 +17,13 @@ import (
 
 // Reindex 全量重扫：重建三份 index.json。
 func (g *Ingester) Reindex() (ReindexResult, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reindex()
+}
+
+// reindex 重扫主体。调用方须持有 g.mu。
+func (g *Ingester) reindex() (ReindexResult, error) {
 	res := ReindexResult{}
 	svcDir := filepath.Join(g.CairnDir, "services")
 	now := time.Now().UTC()

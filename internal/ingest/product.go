@@ -20,6 +20,8 @@ import (
 // 产品包不重签 manifest（在线通道由产品清单签名覆盖；包内 signature 为
 // 预留字段），整包 sha 即内容指纹。
 func (g *Ingester) PublishProduct(pkgPath string) (*Result, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	m, err := openProductManifest(pkgPath)
 	if err != nil {
 		return nil, fmt.Errorf("产品包校验失败: %w", err)
@@ -63,7 +65,7 @@ func (g *Ingester) PublishProduct(pkgPath string) (*Result, error) {
 	if err := moveFile(pkgPath, dst); err != nil {
 		return nil, err
 	}
-	if _, err := g.Reindex(); err != nil {
+	if _, err := g.reindex(); err != nil {
 		return nil, fmt.Errorf("落位成功但清单重建失败（可经 /rescan 修复）: %w", err)
 	}
 	return productResult(dst, m, canonical, false)

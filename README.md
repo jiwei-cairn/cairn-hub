@@ -31,7 +31,7 @@
 | `GET /cairn/**` | **远程升级**：同一业务账户。静态文件，支持 Range |
 | `GET /v1/market/**` | **市场下载**：公开，不校验账户 |
 | `POST /rescan` | 业务账户下重扫：全量重建三份 index.json |
-| 故障注入 | 启动加 `-faults` 后，`?fault=bad-hash\|corrupt\|slow\|500`（仅开发验证） |
+| 故障注入 | `hub.yaml` 里 `faults: true` 后，`?fault=bad-hash\|corrupt\|slow\|500`（仅开发验证） |
 
 ## 快速上手
 
@@ -42,15 +42,16 @@
 # 0. 构建（唯一产物：cairn-hub）
 make build
 
-# 1. 启动（密钥和注册库落在 -data，首次自动生成）
-./cairn-hub -root ./ota-root -addr :8090 -data ./hub-data
+# 1. 启动。参数在 hub.yaml，不使用命令行。
+#    工作目录没有 hub.yaml 时，会生成一份默认配置再启动。
+./cairn-hub
 # 管理页：http://127.0.0.1:8090/admin/
-# 管理员口令每次启动重新生成，打印在日志里，并覆盖 hub-data/admin.token
-# 页内完成：发布服务包和产品、添加 / 停用业务账户、重扫
+# 管理员口令每次启动重新生成，只写在 hub-data/admin.token，不打印口令本身。
+# hub.yaml 的 adminToken 留空才是这个行为；填写后口令固定，且不写 admin.token。
+# 页内完成：发布服务包和产品、添加 / 停用业务账户、重扫、重签全部包
 
-# 业务流程验证（平台尚未填写业务账户时）：-anon-publish 跳过升级与发布认证。
-# 仅限联调，生产禁止。市场下载始终公开。
-make run-anon
+# 业务流程验证（平台尚未填写业务账户时）：把 hub.yaml 的 anonPublish 改为 true。
+# 仅限联调，生产必须保持 false。市场下载始终公开。
 
 # 启动后确认对端版本（应返回 JSON，含 apiVersion）
 curl -s http://127.0.0.1:8090/healthz
@@ -73,24 +74,29 @@ curl -s http://127.0.0.1:8090/healthz
 ```
 
 - **内容签名**留在 Hub 内部：发布时自动签名，管理页不再展示密钥；
+- **密钥轮换**：删除 `hub-data/content.key`（连同 `.keyid` / `.pub`）后重启即生成新钥匙，
+  再到管理页点「重签全部包」把存量包换成新签名；设备侧须先信任新公钥；
 - **私钥纪律**（§12）：`hub-data/` 不入库、私钥绝不经网络发送；不提供 `--skip-verify`；
-- **生产 TLS**：`-tls-cert/-tls-key` 或反向代理终止。
+- **生产 TLS**：`hub.yaml` 的 `tlsCert` / `tlsKey`，或反向代理终止。
 
 ## 目录
 
 | 路径 | 职责 |
 |---|---|
-| `main.go` | 唯一入口 |
+| `main.go` | 唯一入口，从 hub.yaml 读取启动参数 |
+| `internal/config` | hub.yaml 的查找、生成与解析 |
 | `internal/server` | HTTP 服务与管理页 |
 | `internal/ingest` | 验包、冲突判定、内容签名、清单重建 |
 | `internal/hubstore` | 业务账户（SQLite） |
 | `internal/keys` | 内容签名密钥（内部使用，不出现在管理页） |
 | `internal/admintoken` | 管理页口令（每次启动更换） |
+| `hub.yaml` | 启动参数。工作目录没有该文件时自动生成，可能含管理口令，不入库 |
 | `hub-data/` | 本机运行数据，首次启动生成，不入库 |
 
 ## 依赖
 
 - `internal/pack`、`internal/trust`：包格式与内容签名，随本程序一起编译。成熟后再抽成独立包
+- `gopkg.in/yaml.v3`：读取 hub.yaml
 
 ## Roadmap
 

@@ -137,6 +137,68 @@ func TestPublishFlow(t *testing.T) {
 	}
 }
 
+func TestResignAllRotatesKey(t *testing.T) {
+	dir := t.TempDir()
+	cairnDir := filepath.Join(dir, "root", "cairn")
+	if err := os.MkdirAll(filepath.Join(cairnDir, "services"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pubA, privA, err := trust.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gA := &Ingester{CairnDir: cairnDir, ContentPriv: privA, ContentKeyID: "content-old"}
+	pkg := buildTestPkg(t, dir, "1.0.0", "resign-content")
+	if _, err := gA.Publish(pkg); err != nil {
+		t.Fatal(err)
+	}
+	released := releasedOf(t, cairnDir, "demo", "1.0.0")
+
+	// 轮换：新密钥的发布器对同一目录重签全部包。
+	pubB, privB, err := trust.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gB := &Ingester{CairnDir: cairnDir, ContentPriv: privB, ContentKeyID: "content-new"}
+	res, err := gB.ResignAll()
+	if err != nil {
+		t.Fatalf("重签失败: %v", err)
+	}
+	if res.Resigned != 1 || res.Skipped != 0 {
+		t.Fatalf("应重签 1 个包、跳过 0，实际 %+v", res)
+	}
+
+	// 存量包签名已换成新密钥：新钥匙验得过，旧钥匙验不过。
+	stored := filepath.Join(cairnDir, "services", "demo", "demo-1.0.0-linux-amd64.cairnpkg")
+	p, err := pack.Open(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := trust.VerifyManifest(p.Manifest, trust.KeyRing{"content-new": pubB}); err != nil {
+		t.Fatalf("重签后新密钥应验证通过: %v", err)
+	}
+	if err := trust.VerifyManifest(p.Manifest, trust.KeyRing{"content-old": pubA}); err == nil {
+		t.Fatal("重签后旧密钥不应再验证通过（旧签名须被整体替换）")
+	}
+
+	// 清单用新密钥签名，releasedAt 不漂移。
+	idxRaw, err := os.ReadFile(filepath.Join(cairnDir, "services", "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	si, err := pack.ParseServicesIndex(idxRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := trust.VerifyIndex(si, trust.KeyRing{"content-new": pubB}); err != nil {
+		t.Fatalf("重签后清单应能用新密钥验证: %v", err)
+	}
+	if got := releasedOf(t, cairnDir, "demo", "1.0.0"); !got.Equal(released) {
+		t.Fatalf("重签后 releasedAt 漂移：%v → %v", released, got)
+	}
+}
+
 func TestReindexSkipsBadPackage(t *testing.T) {
 	dir := t.TempDir()
 	cairnDir := filepath.Join(dir, "cairn")

@@ -67,6 +67,7 @@
   .row .field { flex: 1; min-width: 140px; }
   .row .field.narrow { flex: 0 0 120px; }
   .banner { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-top: 10px; }
+  .banner.warn { border-color: var(--danger); font-weight: 600; }
   .hidden { display: none; }
   .err { color: var(--danger); }
   pre, .key {
@@ -101,14 +102,18 @@
       <button class="primary" type="submit">进入</button>
     </form>
     <p id="login-err" class="err"></p>
-    <p class="muted">口令在每次启动时重新生成，写在启动日志和数据目录的 admin.token。业务账户不能打开本页。</p>
+    <p class="muted">每次启动都会换一次口令，写在数据目录的 admin.token。hub.yaml 里填写了 adminToken 时使用那个口令，不再写这个文件。业务账户不能打开本页。</p>
   </section>
 
   <div id="app" class="hidden">
     <section>
       <div class="row" style="justify-content: space-between; align-items: center;">
         <h2 style="margin:0">概览</h2>
-        <button type="button" id="rescan">重新扫描</button>
+        <div class="row">
+          <button type="button" id="rescan">重新扫描</button>
+          <button type="button" id="resign">重签全部包</button>
+          <button type="button" id="logout">退出</button>
+        </div>
       </div>
       <div class="stats" style="margin-top:12px">
         <div class="stat"><b id="n-pkg">–</b><span>微服务包</span></div>
@@ -116,12 +121,13 @@
         <div class="stat"><b id="n-user">–</b><span>有效账户</span></div>
         <div class="stat"><b id="n-mode">–</b><span>升级与发布</span></div>
       </div>
-      <div id="anon" class="banner hidden">当前以匿名模式运行，升级和发布不校验业务账户。正式环境不要使用这个开关。</div>
+      <div id="anon" class="banner warn hidden">hub.yaml 里 anonPublish 为 true。升级和发布不校验业务账户。页面上没有关闭它的开关。</div>
       <p id="scan-msg" class="muted"></p>
     </section>
 
-    <section>
+    <section id="sec-publish">
       <h2>发布</h2>
+      <p class="muted">发布历史还没接上，这里只负责把包收进来。</p>
       <form id="pub-pkg" class="row">
         <div class="field">
           <label for="pkg-file">服务包 .cairnpkg</label>
@@ -139,23 +145,22 @@
       <p id="pub-msg" class="muted"></p>
     </section>
 
-    <section>
-      <h2>微服务</h2>
+    <section id="sec-catalog">
+      <h2>目录</h2>
+      <p class="muted">当前收纳的微服务和产品。删除还没接上，不能从这里删包。</p>
+      <h3 style="font-size:15px">微服务</h3>
       <table>
         <thead><tr><th>名称</th><th>版本</th><th>系统</th><th>架构</th><th>大小</th><th>发布时间</th></tr></thead>
         <tbody id="svc-body"></tbody>
       </table>
-    </section>
-
-    <section>
-      <h2>产品</h2>
+      <h3 style="font-size:15px;margin-top:18px">产品</h3>
       <table>
         <thead><tr><th>名称</th><th>版本</th><th>展示名</th><th>包含的服务</th></tr></thead>
         <tbody id="prod-body"></tbody>
       </table>
     </section>
 
-    <section>
+    <section id="sec-users">
       <h2>业务账户</h2>
       <p class="muted">这些账户不能打开本页。把用户名和口令填到平台「设置 → 远程升级服务器」，该平台才能远程升级和发布。市场访问不需要账户。</p>
       <form id="user-form" class="row">
@@ -256,6 +261,16 @@ function showSecret(name, password) {
   box.innerHTML = '账户 <b>' + esc(name) + '</b> 的口令只显示这一次，请填到平台的远程升级服务器设置：<pre class="key">' + esc(password) + '</pre>';
 }
 
+function logout() {
+  token = '';
+  sessionStorage.removeItem('cairn-hub-admin');
+  $('token').value = '';
+  show('login', true);
+  show('app', false);
+}
+
+$('logout').addEventListener('click', logout);
+
 $('login-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   $('login-err').textContent = '';
@@ -298,6 +313,18 @@ $('rescan').addEventListener('click', async () => {
   try {
     const r = await api('/admin/api/rescan', { method: 'POST' });
     $('scan-msg').textContent = '扫描完成：服务包 ' + r.packages + '，产品 ' + r.products + '，跳过 ' + r.skipped;
+    await loadAll();
+  } catch (e) {
+    $('scan-msg').textContent = e.message;
+  }
+});
+
+$('resign').addEventListener('click', async () => {
+  if (!confirm('用当前内容密钥重签全部服务包？密钥轮换后需要执行一次，设备侧须已信任新公钥。')) return;
+  $('scan-msg').textContent = '正在重签…';
+  try {
+    const r = await api('/admin/api/resign', { method: 'POST' });
+    $('scan-msg').textContent = '重签完成：' + r.resigned + ' 个包已用当前密钥签名，跳过 ' + r.skipped + '，清单已重建';
     await loadAll();
   } catch (e) {
     $('scan-msg').textContent = e.message;

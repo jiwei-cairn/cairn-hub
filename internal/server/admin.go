@@ -30,6 +30,7 @@ func mountAdmin(mux *http.ServeMux, srv *server) {
 	mux.HandleFunc("POST /admin/api/publish", srv.withAdmin(srv.handleAdminPublish))
 	mux.HandleFunc("POST /admin/api/publish-product", srv.withAdmin(srv.handleAdminPublishProduct))
 	mux.HandleFunc("POST /admin/api/rescan", srv.withAdmin(srv.handleAdminRescan))
+	mux.HandleFunc("POST /admin/api/resign", srv.withAdmin(srv.handleAdminResign))
 	mux.HandleFunc("GET /admin/api/users", srv.withAdmin(srv.handleAdminUsers))
 	mux.HandleFunc("POST /admin/api/users", srv.withAdmin(srv.handleAdminCreateUser))
 	mux.HandleFunc("POST /admin/api/users/reset", srv.withAdmin(srv.handleAdminResetUser))
@@ -175,6 +176,15 @@ func (s *server) handleAdminProducts(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleAdminRescan(w http.ResponseWriter, r *http.Request) {
 	res, err := s.ing.Reindex()
+	if err != nil {
+		writeAdminErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, res)
+}
+
+func (s *server) handleAdminResign(w http.ResponseWriter, r *http.Request) {
+	res, err := s.ing.ResignAll()
 	if err != nil {
 		writeAdminErr(w, http.StatusInternalServerError, err.Error())
 		return
