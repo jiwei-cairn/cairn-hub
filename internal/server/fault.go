@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// withFaultInjection 对 /cairn 请求按 ?fault= 参数注入故障。仅 -faults 打开时挂上。
+// withFaultInjection 对 /cairn 请求按 ?fault= 参数注入故障。仅 hub.yaml 的 faults 为 true 时挂上。
 //
 //	bad-hash  services/index.json 中的 sha256 被改写（验证下载后哈希校验）
 //	corrupt   包响应截断一半（验证完整性校验与重试）

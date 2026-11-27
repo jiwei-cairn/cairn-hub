@@ -38,7 +38,7 @@ import (
 // APIVersion 当前发布协议版本。客户端据此判定对端是否可解析。
 const APIVersion = 1
 
-// Config 启动参数。空字符串由调用方填好默认值。
+// Config 启动参数，由 hub.yaml 填入。路径由配置加载器转成绝对路径。
 type Config struct {
 	Root        string
 	Addr        string
@@ -131,7 +131,6 @@ func Run(cfg Config) error {
 		APIVersion, srv.anonPublish, cfg.Faults)
 	if adminCreated {
 		log.Printf("管理口令已写入 %s", admintoken.Path(cfg.Data))
-		log.Printf("管理口令（本次启动）: %s", adminPass)
 	}
 
 	errCh := make(chan error, 1)
@@ -243,7 +242,7 @@ func handleHelp(w http.ResponseWriter, r *http.Request) {
   POST /publish-product    平台发布 .cairnproduct（业务账户）
   POST /rescan             平台重扫（业务账户）
   GET  /v1/market/**       市场清单与包下载（公开）
-  故障注入需启动时加 -faults，附加在 /cairn 请求上：
+  故障注入需在 hub.yaml 把 faults 设为 true，附加在 /cairn 请求上：
        ?fault=bad-hash|corrupt|slow|500
 `)
 }

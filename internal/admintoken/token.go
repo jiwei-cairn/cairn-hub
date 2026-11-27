@@ -33,5 +33,5 @@ func Ensure(dir, explicit string) (token string, created bool, err error) {
 	return token, true, nil
 }
 
-// Path 口令文件路径（仅在未通过 -admin-token 指定时使用）。
+// Path 口令文件路径。hub.yaml 的 adminToken 非空时不写这个文件。
 func Path(dir string) string { return filepath.Join(dir, fileName) }

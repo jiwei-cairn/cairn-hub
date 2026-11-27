@@ -24,7 +24,7 @@ endif
 help:
 	@echo "make build      本机编译唯一入口 cairn-hub（产物在当前目录）"
 	@echo "make run        前台运行 hub（认证模式）"
-	@echo "make run-anon   前台运行 hub（-anon-publish，仅业务流程验证）"
+	@echo "make run-anon   提示如何打开 hub.yaml 的 anonPublish（不再从命令行打开）"
 	@echo "make linux      交叉编译 linux/amd64 + arm64 产物到 dist/"
 	@echo "make windows    交叉编译 windows/amd64 产物到 dist/"
 	@echo "make vet        go vet + 单测 + 双平台编译（CI 门禁）"
@@ -37,10 +37,11 @@ build:
 	@echo "启动前确认时间戳：$(BIN)$(EXE) 应为刚刚"
 
 run: build
-	./$(BIN)$(EXE) -root ./ota-root -addr :8090 -data ./hub-data
+	./$(BIN)$(EXE)
 
-run-anon: build
-	./$(BIN)$(EXE) -root ./ota-root -addr :8090 -data ./hub-data -anon-publish
+run-anon:
+	@echo "把 hub.yaml 的 anonPublish 改为 true 后执行 make run。生产环境保持 false。"
+	@exit 1
 
 all: linux windows
 

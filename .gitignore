@@ -13,6 +13,7 @@ dist/
 # ---- 运行产物（密钥、注册库、管理口令；绝不入库）----
 ota-root/
 hub-data/
+hub.yaml
 
 # 本机编译产物（make build 写在仓库根；*.exe 已覆盖 Windows）
 /cairn-hub
