@@ -65,15 +65,16 @@ curl -s http://127.0.0.1:8090/healthz
   每次启动更换口令，只能打开 /admin/，在这里添加业务账户
 
 业务账户
-  用户名 + 口令，填在平台「设置 → 远程升级服务器」
+  用户名 + 口令 + 内容公钥（创建/重置时一并交付），填在平台「设置 → 业务账户与内容公钥」
   可远程升级（GET /cairn/**）、发布软件、发布产品、重扫
   不能打开管理页
 
 市场
-  GET /v1/market/** 公开
+  GET /v1/market/** 公开（核验市场包签名同样需要导入内容公钥）
 ```
 
-- **内容签名**留在 Hub 内部：发布时自动签名，管理页不再展示密钥；
+- **内容签名**留在 Hub 内部：发布时自动签名，私钥不出现在管理页；
+  公钥随业务账户创建/重置一次性交付，`/healthz` 不再公开公钥；
 - **密钥轮换**：删除 `hub-data/content.key`（连同 `.keyid` / `.pub`）后重启即生成新钥匙，
   再到管理页点「重签全部包」把存量包换成新签名；设备侧须先信任新公钥；
 - **私钥纪律**（§12）：`hub-data/` 不入库、私钥绝不经网络发送；不提供 `--skip-verify`；
@@ -88,7 +89,7 @@ curl -s http://127.0.0.1:8090/healthz
 | `internal/server` | HTTP 服务与管理页 |
 | `internal/ingest` | 验包、冲突判定、内容签名、清单重建 |
 | `internal/hubstore` | 业务账户（SQLite） |
-| `internal/keys` | 内容签名密钥（内部使用，不出现在管理页） |
+| `internal/keys` | 内容签名密钥（私钥不出服务器；公钥随账户交付） |
 | `internal/admintoken` | 管理页口令（每次启动更换） |
 | `hub.yaml` | 启动参数。工作目录没有该文件时自动生成，可能含管理口令，不入库 |
 | `hub-data/` | 本机运行数据，首次启动生成，不入库 |
@@ -97,6 +98,7 @@ curl -s http://127.0.0.1:8090/healthz
 
 - `internal/pack`、`internal/trust`：包格式与内容签名，随本程序一起编译。成熟后再抽成独立包
 - `gopkg.in/yaml.v3`：读取 hub.yaml
+- `gorm.io/gorm` + `github.com/glebarez/sqlite`：业务账户存储（纯 Go，无 CGO）
 
 ## Roadmap
 

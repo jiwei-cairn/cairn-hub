@@ -91,6 +91,58 @@ func adminDo(t *testing.T, srv *httptest.Server, method, path, token string, bod
 	return resp
 }
 
+// TestPublicKeyDelivery 公钥交付模型守卫：healthz 不得公开内容公钥；
+// 创建/重置账户的响应必须附带公钥与钥匙编号（一次性交付给客户导入平台）。
+func TestPublicKeyDelivery(t *testing.T) {
+	srv := newAdminServer(t)
+	defer srv.Close()
+
+	hz, err := srv.Client().Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hz.Body.Close()
+	var health map[string]any
+	if err := json.NewDecoder(hz.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := health["contentKeyId"]; ok {
+		t.Fatal("healthz 不应再公开 contentKeyId（公钥随账户交付）")
+	}
+	if _, ok := health["contentPublicKey"]; ok {
+		t.Fatal("healthz 不应再公开 contentPublicKey（公钥随账户交付）")
+	}
+
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/admin/api/users", map[string]any{"username": "site-key"}},
+		{"/admin/api/users/reset", map[string]any{"username": "site-key"}},
+	} {
+		resp := adminDo(t, srv, http.MethodPost, tc.path, "test-token", tc.body)
+		var env struct {
+			Code int `json:"code"`
+			Data struct {
+				Password         string `json:"password"`
+				ContentKeyID     string `json:"contentKeyId"`
+				ContentPublicKey string `json:"contentPublicKey"`
+			} `json:"data"`
+		}
+		err := json.NewDecoder(resp.Body).Decode(&env)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env.Code != 0 || env.Data.Password == "" {
+			t.Fatalf("%s 应成功并发口令一次，实际 %+v", tc.path, env)
+		}
+		if env.Data.ContentKeyID == "" || env.Data.ContentPublicKey == "" {
+			t.Fatalf("%s 响应应附带内容公钥与钥匙编号，实际 %+v", tc.path, env.Data)
+		}
+	}
+}
+
 func TestAdminPageAndUsers(t *testing.T) {
 	srv := newAdminServer(t)
 	defer srv.Close()

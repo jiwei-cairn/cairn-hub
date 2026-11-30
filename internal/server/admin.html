@@ -162,7 +162,7 @@
 
     <section id="sec-users">
       <h2>业务账户</h2>
-      <p class="muted">这些账户不能打开本页。把用户名和口令填到平台「设置 → 远程升级服务器」，该平台才能远程升级和发布。市场访问不需要账户。</p>
+      <p class="muted">这些账户不能打开本页。把用户名、口令和随账户交付的内容公钥填到平台「设置 → 业务账户与内容公钥」，该平台才能远程升级和发布。市场访问不需要账户，但核验市场包签名同样需要导入内容公钥。</p>
       <form id="user-form" class="row">
         <div class="field">
           <label for="user-name">用户名</label>
@@ -255,10 +255,11 @@ async function loadAll() {
   ) : [emptyRow(4, '还没有业务账户')]).join('');
 }
 
-function showSecret(name, password) {
+function showSecret(name, password, keyId, publicKey) {
   const box = $('user-secret');
   box.classList.remove('hidden');
-  box.innerHTML = '账户 <b>' + esc(name) + '</b> 的口令只显示这一次，请填到平台的远程升级服务器设置：<pre class="key">' + esc(password) + '</pre>';
+  box.innerHTML = '账户 <b>' + esc(name) + '</b> 的口令只显示这一次，请填到平台「设置 → 业务账户与内容公钥」：<pre class="key">' + esc(password) + '</pre>'
+    + '<div class="key-block">内容公钥（随账户一并交付，导入平台后用于核验包签名；钥匙编号 <b>' + esc(keyId) + '</b>）：<pre class="key">' + esc(publicKey) + '</pre></div>';
 }
 
 function logout() {
@@ -340,7 +341,7 @@ $('user-form').addEventListener('submit', async (ev) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username }),
     });
-    showSecret(r.username, r.password);
+    showSecret(r.username, r.password, r.contentKeyId, r.contentPublicKey);
     $('user-name').value = '';
     await loadAll();
   } catch (e) {
@@ -363,7 +364,7 @@ $('user-body').addEventListener('click', async (ev) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: reset }),
       });
-      showSecret(r.username, r.password);
+      showSecret(r.username, r.password, r.contentKeyId, r.contentPublicKey);
       return;
     }
     if (disable) {

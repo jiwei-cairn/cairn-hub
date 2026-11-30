@@ -14,6 +14,7 @@ import (
 	"github.com/jiwei-cairn/cairn-hub/internal/hubstore"
 	"github.com/jiwei-cairn/cairn-hub/internal/ingest"
 	"github.com/jiwei-cairn/cairn-hub/internal/pack"
+	"github.com/jiwei-cairn/cairn-hub/internal/trust"
 )
 
 //go:embed admin.html
@@ -214,7 +215,12 @@ func (s *server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeAdminErr(w, accountStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"username": strings.TrimSpace(req.Username), "password": plain})
+	writeJSON(w, map[string]any{
+		"username":         strings.TrimSpace(req.Username),
+		"password":         plain,
+		"contentKeyId":     s.keys.ContentKeyID,
+		"contentPublicKey": trust.EncodePublicKey(s.keys.ContentPub),
+	})
 }
 
 func (s *server) handleAdminResetUser(w http.ResponseWriter, r *http.Request) {
@@ -227,7 +233,12 @@ func (s *server) handleAdminResetUser(w http.ResponseWriter, r *http.Request) {
 		writeAdminErr(w, accountStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"username": name, "password": plain})
+	writeJSON(w, map[string]any{
+		"username":         name,
+		"password":         plain,
+		"contentKeyId":     s.keys.ContentKeyID,
+		"contentPublicKey": trust.EncodePublicKey(s.keys.ContentPub),
+	})
 }
 
 func (s *server) handleAdminDisableUser(w http.ResponseWriter, r *http.Request) {

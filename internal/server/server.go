@@ -30,7 +30,6 @@ import (
 	"github.com/jiwei-cairn/cairn-hub/internal/hubstore"
 	"github.com/jiwei-cairn/cairn-hub/internal/ingest"
 	"github.com/jiwei-cairn/cairn-hub/internal/keys"
-	"github.com/jiwei-cairn/cairn-hub/internal/trust"
 
 	"gorm.io/gorm"
 )
@@ -210,15 +209,14 @@ func listenHint(addr string) string {
 }
 
 // healthInfo GET /healthz 的响应：存活 + 服务端能力声明。
+// 内容公钥不经此接口公开：随业务账户创建/重置一次性交付，由客户导入平台。
 type healthInfo struct {
-	Status           string   `json:"status"`
-	Time             string   `json:"time"`
-	Server           string   `json:"server"`
-	APIVersion       int      `json:"apiVersion"`
-	Endpoints        []string `json:"endpoints"`
-	Anonymous        bool     `json:"anonymous"`
-	ContentKeyID     string   `json:"contentKeyId"`
-	ContentPublicKey string   `json:"contentPublicKey"`
+	Status     string   `json:"status"`
+	Time       string   `json:"time"`
+	Server     string   `json:"server"`
+	APIVersion int      `json:"apiVersion"`
+	Endpoints  []string `json:"endpoints"`
+	Anonymous  bool     `json:"anonymous"`
 }
 
 func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -226,10 +224,8 @@ func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(healthInfo{
 		Status: "ok", Time: time.Now().Format(time.RFC3339),
 		Server: "cairn-hub", APIVersion: APIVersion,
-		Endpoints:        []string{"/publish", "/publish-product", "/rescan"},
-		Anonymous:        s.anonPublish,
-		ContentKeyID:     s.keys.ContentKeyID,
-		ContentPublicKey: trust.EncodePublicKey(s.keys.ContentPub),
+		Endpoints: []string{"/publish", "/publish-product", "/rescan"},
+		Anonymous: s.anonPublish,
 	})
 }
 
